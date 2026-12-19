@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+
+# Compiled Rust binaries & Windows debug artifacts
+rust_kakuro/*.exe
+rust_kakuro/*.pdb
+rust_kakuro/amadeus_kakuro
+rust_kakuro/gen_kakuro
+
+# Cached Python pickle datasets (regenerable / superseded by Rust .txt)
+data/*.pkl
+
+# Intermediate ablation & failed experiment checkpoints
+# (Keep only the 3 clean 1.09 MB flagship FP32 checkpoints!)
+checkpoints/*.safetensors
+!checkpoints/amadeus_lagrange_kakuro_v2_eprop_8k.safetensors
+!checkpoints/amadeus_lagrange_kakuro_v2_bptt_8k.safetensors
+!checkpoints/amadeus_lagrange_kakuro_online_c2_cls.safetensors
+
+# Uncomment if you want to keep internal agent memory local
+# AGENTS.md
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
