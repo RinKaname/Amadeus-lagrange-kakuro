@@ -61,17 +61,19 @@ def run_tests():
     print(f"Running Amadeus-Lagrange-Kakuro verification on {device}...")
     batch = make_synthetic_batch(device)
 
-    for cell_type, use_cr, arith_w in (
-        ("deltanet", False, 0.0),
-        ("deltanet", True, 0.15),
-        ("ema", False, 0.0),
+    for cell_type, beta_max, use_cr, arith_w in (
+        ("deltanet", 1.0, False, 0.0),
+        ("gdn2", 1.0, False, 0.0),
+        ("gdn2", 2.0, False, 0.0),
+        ("deltanet", 1.0, True, 0.15),
+        ("ema", 1.0, False, 0.0),
     ):
-        tag_s = f"{cell_type}" + ("+cross_run+arith" if use_cr else "")
+        tag_s = f"{cell_type}(b={beta_max})" + ("+cross_run+arith" if use_cr else "")
         print(f"\n--- Testing '{tag_s}' ---")
         torch.manual_seed(7)
         model = AmadeusLagrangeKakuro(
             hidden_dim=64, run_dim=32, n_state=8, p_head=8, rank=2,
-            num_steps=8, msg_dim=16, cell_type=cell_type, beta_max=1.0,
+            num_steps=8, msg_dim=16, cell_type=cell_type, beta_max=beta_max,
             use_cross_run=use_cr,
         ).to(device)
 
@@ -126,7 +128,7 @@ def run_tests():
             kept, stripped = export_inference_safetensors(model, p_ckpt, strip_feedback=True)
             model2 = AmadeusLagrangeKakuro(
                 hidden_dim=64, run_dim=32, n_state=8, p_head=8, rank=2,
-                num_steps=8, msg_dim=16, cell_type=cell_type, beta_max=1.0,
+                num_steps=8, msg_dim=16, cell_type=cell_type, beta_max=beta_max,
                 use_cross_run=use_cr,
             ).to(device)
             load_kakuro_safetensors(model2, p_ckpt, strict=False)

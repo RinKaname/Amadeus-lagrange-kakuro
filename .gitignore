@@ -9,6 +9,7 @@ venv/
 # Compiled Rust binaries & Windows debug artifacts
 rust_kakuro/*.exe
 rust_kakuro/*.pdb
+rust_kakuro/*.o
 rust_kakuro/amadeus_kakuro
 rust_kakuro/gen_kakuro
 

@@ -19,8 +19,8 @@ A **`279,334`-parameter (`1.09 MB` FP32)** neural Kakuro solver trained **100% i
      * Held-out `9×9` OOD 1-shot jumped **`37.3% → 41.3%` (`+4.0%`)**
      * Held-out `9×9` Hard (Non-AC-3) 1-shot **nearly doubled (`13.2% → 23.7%`, `+10.5%`)**
      * In-distribution `6×6–8×8` retention stayed **`81.8% → 81.8%` (`368/450` — literally `0.0%` catastrophic forgetting!)**
-4. **Zero-Crate Native Rust AVX2+FMA Engine**:
-   * Single-file `rust_kakuro/main.rs` compiles in ~1–2 minutes (`rustc -C opt-level=3 -C target-cpu=native -C lto=fat`) with **zero external crates**, 4-row unrolled AVX2+FMA GEMV, precomputed static projections, fused DeltaNet projections, and exact FP32 parity (`max_abs_diff = 2.62e-6`, `argmax_match = True`).
+4. **Zero-Crate Native Rust AVX2+FMA Engine + Interactive Kakuro Game & Brain Inspector**:
+   * Single-file `rust_kakuro/main.rs` + `rust_kakuro/game_server.rs` compiles with **zero external crates** (`rustc -C opt-level=3 -C target-cpu=native -C lto=fat`), 4-row unrolled AVX2+FMA GEMV, precomputed static projections, exact FP32 parity (`max_abs_diff = 2.62e-6`, `argmax_match = True`), plus an interactive web UI (`game/index.html`) with **Steins;Gate Nixie Tube** digit mode, live `k = 1 → 48` attractor & Lagrange $\nu_r$ pressure playback, Pure AC-3 & Exact MRV symbolic solvers, and parallel 5-solver live comparison.
 
 ---
 
@@ -71,9 +71,22 @@ All checkpoints share the **exact same `279,334`-parameter architecture** (`1.09
 | Exp C1: Warmup `4e-5` + L2 Anchor *(no replay)* | `68.5%` (`411`) | `79.6%` (`358`) | `35.3%` (`53`) | `18.4%` (`7`) | **Partial** *(`-2.2%` forgetting)* |
 | **Exp C2: Online CLS (`S2→S1` + Label-Free Replay)** | **`71.7%` (`430`)** | **`81.8%` (`368`, `0.0%` loss)** | **`41.3%` (`62`, `+4.0%`)** | **`23.7%` (`9`, `+10.5%`)** | **PROVEN** *(`38` updates)* |
 
-### 3. Honest Negative Results (What We Tested & Cleanly Falsified)
+### 3. Extreme Zero-Shot OOD Stress Test (`data/bench_10x10_ood.txt` — 100 Unseen `10×10` Boards, `0 Easy / 60 Medium / 40 Hard`)
+
+Two full grid sizes beyond `5×5–8×8` training (native Rust AVX2+FMA, 8 threads):
+
+| Mode (`100` `10×10` OOD Boards: `60 M / 40 H`) | **100% ZeroBP (`v2_eprop_8k`)** | **ZeroBP + Online CLS (`online_c2_cls`, 38 unlabeled `9×9` updates)** | **Exact BPTT (`v2_bptt_8k`)** | ZeroBP / BPTT |
+| :--- | :---: | :---: | :---: | :---: |
+| Fixed `K=64 → K=96` *(no EE, 6× train depth)* | `20.0% → 21.0%` *(zero drift)* | `22.0% → 21.0%` (`79.9%c`) | `35.0% → 35.0%` | `62.9%` |
+| **`1-Shot K=96 --early-exit`** | `25.0%` (`78.9%c`) | **`25.0%`** (`79.8%c`) | **`38.0%`** (`83.6%c`) | `65.8%` |
+| **`Bifurcate(r=2, K=64+32)`** | **`41.0%`** (`E_true: 71.4%`) | `38.0%` (`82.0%c`) | **`54.0%`** (`M: 71.7%`) | `75.9%` |
+| **`Iter(1cell, g=nu:0.10) K=16-EE`** | `43.0%` (`H: 20.0%`) | **`44.0%`** (**`H: 25.0%`** *beats BPTT!*) | `46.0%` (`H: 22.5%`) | **`95.7%`** |
+| **`RevIter(g=nu, maxR=8, spk=0.0)`** | `48.0%` (`H: 25.0%`) | **`49.0%`** (`H: 27.5%`) | **`51.0%`** (`H: 30.0%`) | **`96.1%`** |
+
+### 4. Honest Negative Results (What We Tested & Cleanly Falsified)
 
 In the spirit of transparent science, we also ship every controlled ablation that **failed**:
+* **Gated DeltaNet-2 (`arXiv:2605.22791v2`, `cell_type="gdn2"`, `run_gdn2_ablation.py`)**: Verified exact `K=1` ZeroBP math (`cos = +1.00000, 0.17°`), and confirmed within GDN-2 that decoupling reflection erase $b_t \in [0, 2]$ from bounded write $w_t \in [0, 1]$ stayed rock-stable (`z@48 = 1.46`) and beat `b_t ∈ [0, 1]` on every deep/hard metric (`Bench64: 36.0% vs 34.5%`, `Hard: 5.5% vs 2.2% [2.5×]`, `10×10: 2.0% vs 0.0%`). However, against our scalar-$\beta$ ZeroBP baseline (`38.0%` `Bench64`, `6.6%` `Hard`, `5.0%` `10×10`), expanding `2` scalar gates to `96` instantaneous-only channel gates lowered `K=8` `cell_mimo` alignment (`+0.906 → +0.696`), leaving clean `deltanet(beta_max=1.0)` undefeated for Zero-Backprop Kakuro.
 * **Ordinal / Run-Sum Auxiliary Gradient (`arith_w=0.15`)**: Cut Sum-only Hard failures (`17.6% → 12.8%`), but continuous averaging softened discrete `AllDifferent` mass (`Bench48 -5.0%`, `9×9` collapsed `7.3% → 1.3%`).
 * **2-Hop Cross-Run Laplacian (`cross_run=ON`)**: Beat baseline at training horizon `K=16` (`39.0%` vs `36.8%`), but stiffer 2-hop feedback hurt deep `K=48` extrapolation (`-4.7%`).
 * **Hard-Only Recycling from Scratch (`hard_recycle=ON`)**: Starved early AC-3 convergence (`-7.4%`).
@@ -101,6 +114,10 @@ rustc -C opt-level=3 -C target-cpu=native -C lto=fat rust_kakuro/main.rs -o rust
 # Contradiction-triggered B=2 neural bifurcation (r=2)
 ./rust_kakuro/amadeus_kakuro --ckpt checkpoints/amadeus_lagrange_kakuro_online_c2_cls.safetensors \
     --bench data/bench_kakuro_2026.txt --steps 48 --branch-steps 32 --bifurcate --bifurcate-rounds 2 --threads 8
+
+# Launch the interactive Kakuro Game & Neural Brain Inspector (Steins;Gate Nixie Tube UI!)
+./rust_kakuro/amadeus_kakuro --serve 8080 --ckpt-dir checkpoints --html game/index.html
+# Then open http://127.0.0.1:8080 in your browser!
 
 # Verify exact PyTorch <-> Rust FP32 parity (< 1e-5)
 python verify_rust_parity.py --ckpt checkpoints/amadeus_lagrange_kakuro_v2_eprop_8k.safetensors --steps 48
@@ -132,7 +149,9 @@ python online_rlvr_v2.py
 * `train.py` & `train_bptt.py` — 100% Zero-Backprop trainer and apples-to-apples Exact BPTT reference trainer.
 * `online_rlvr.py` & `online_rlvr_v2.py` — Label-free online Zero-Backprop RLVR experiments (GRPO, System 2 → System 1, and Complementary Learning Systems hippocampal replay).
 * `verify_zerobp.py` & `verify_rust_parity.py` — Automated zero-autograd math checks and PyTorch ↔ Rust FP32 parity suite.
-* `run_ablations.py`, `run_v3_ablations.py`, `autopsy_failures.py`, `eval_kakuro.py` — Controlled ablation runners and failure diagnostics.
-* `rust_kakuro/gen_kakuro.rs` & `rust_kakuro/main.rs` — Zero-crate multi-threaded unique Kakuro generator (`555 b/s`) and AVX2+FMA inference engine (`--early-exit`, `--iter`, `--gate-mode`, `--reversible`, `--bifurcate`, `--autopsy`, `--parity`).
+* `run_ablations.py`, `run_v3_ablations.py`, `run_gdn2_ablation.py`, `autopsy_failures.py`, `eval_kakuro.py` — Controlled ablation runners (incl. Gated DeltaNet-2 `H-KAKURO-8`) and failure diagnostics.
+* `rust_kakuro/gen_kakuro.rs`, `rust_kakuro/main.rs`, & `rust_kakuro/game_server.rs` — Zero-crate multi-threaded unique Kakuro generator (`555 b/s`), AVX2+FMA inference engine (`--early-exit`, `--iter`, `--gate-mode`, `--reversible`, `--bifurcate`, `--autopsy`, `--parity`), and local HTTP game server (`--serve`, with Pure AC-3 & Exact MRV symbolic solvers).
+* `game/index.html` — Interactive Kakuro Game & Neural Brain Inspector UI with **Steins;Gate Nixie Tube** SVG display mode, live `k = 1 → 48` attractor & Lagrange $\nu_r$ pressure scrubber, cell belief inspector, AC-3 purple-core visualizer, and parallel 5-solver comparison.
+* `data/bench_10x10_ood.txt` — 100 unseen unique `10×10` Kakuro boards (`0 E / 60 M / 40 H`) for extreme zero-shot OOD evaluation.
 * `checkpoints/` — Clean `1.09 MB` FP32 inference `.safetensors` (`v2_eprop_8k`, `v2_bptt_8k`, `online_c2_cls` — all KP feedback twins stripped).
 * `result_eprop.md` & `hypothesis.md` — Complete experimental tables, epoch trajectories, ablations, and hypothesis log.

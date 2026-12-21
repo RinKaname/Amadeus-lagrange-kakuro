@@ -124,7 +124,7 @@ class GatedDeltaNetMIMOCell(nn.Module):
         beta_max: float = 1.5,
     ):
         super().__init__()
-        assert cell_type in ("deltanet", "ema"), f"Unknown cell_type: {cell_type}"
+        assert cell_type in ("deltanet", "gdn2", "ema"), f"Unknown cell_type: {cell_type}"
         self.H = hidden_dim
         self.N = n_state
         self.P = p_head
@@ -144,8 +144,16 @@ class GatedDeltaNetMIMOCell(nn.Module):
 
         if self.cell_type == "deltanet":
             self.W_beta = nn.Linear(hidden_dim, self.R, bias=True)
+            self.W_b = None
+            self.W_w = None
+        elif self.cell_type == "gdn2":
+            self.W_beta = None
+            self.W_b = nn.Linear(hidden_dim, self.N * self.R, bias=True)
+            self.W_w = nn.Linear(hidden_dim, self.P * self.R, bias=True)
         else:
             self.W_beta = None
+            self.W_b = None
+            self.W_w = None
 
         # Feed-forward SiLU MLP
         self.mlp = nn.Sequential(
@@ -164,8 +172,16 @@ class GatedDeltaNetMIMOCell(nn.Module):
         self.B_lam = nn.Parameter(torch.empty_like(self.W_lambda.weight))
         if self.cell_type == "deltanet":
             self.B_beta = nn.Parameter(torch.empty_like(self.W_beta.weight))
+            self.B_b = None
+            self.B_w = None
+        elif self.cell_type == "gdn2":
+            self.B_beta = None
+            self.B_b = nn.Parameter(torch.empty_like(self.W_b.weight))
+            self.B_w = nn.Parameter(torch.empty_like(self.W_w.weight))
         else:
             self.B_beta = None
+            self.B_b = None
+            self.B_w = None
 
         with torch.no_grad():
             res_scale = 1.0 / math.sqrt(4.0)
@@ -181,6 +197,11 @@ class GatedDeltaNetMIMOCell(nn.Module):
                 # Start beta around ~0.5 (safely contractive; can learn >1.0 for sign flips)
                 init_p = min(0.8, 0.5 / max(0.1, self.beta_max))
                 self.W_beta.bias.fill_(math.log(init_p / (1.0 - init_p)))
+            elif self.cell_type == "gdn2":
+                # Start both erase b_t and write w_t around ~0.5/R (matched to v2 operating point)
+                init_pb = min(0.8, 0.5 / max(0.1, self.beta_max))
+                self.W_b.bias.fill_(math.log(init_pb / (1.0 - init_pb)))
+                self.W_w.bias.zero_()
 
             # Independent random orthogonal KP feedback twins (ZERO weight copy from W!)
             for b_param in self.kp_parameters():
@@ -198,6 +219,9 @@ class GatedDeltaNetMIMOCell(nn.Module):
         ]
         if self.cell_type == "deltanet":
             pairs.append((self.W_beta.weight, self.B_beta))
+        elif self.cell_type == "gdn2":
+            pairs.append((self.W_b.weight, self.B_b))
+            pairs.append((self.W_w.weight, self.B_w))
         return pairs
 
     def kp_parameters(self) -> List[torch.Tensor]:
@@ -221,6 +245,17 @@ class GatedDeltaNetMIMOCell(nn.Module):
             dX = X_t - X_hat
             B_sc = B_t * beta_tilde.unsqueeze(-2)  # (B, M, N, R)
             H_new = H_tilde + torch.matmul(B_sc, dX.transpose(-1, -2))
+        elif self.cell_type == "gdn2":
+            B_t, _ = _l2norm_n_forward(B_raw)
+            B_t = B_t.to(u_in.dtype)
+            b_gate = (self.beta_max / float(self.R)) * torch.sigmoid(self.W_b(x_norm)).view(B, M, self.N, self.R)
+            w_gate = (1.0 / float(self.R)) * torch.sigmoid(self.W_w(x_norm)).view(B, M, self.P, self.R)
+            E_t = b_gate * B_t                                    # (B, M, N, R)
+            Z_t = w_gate * X_t                                    # (B, M, P, R)
+            H_tilde = lam_n.unsqueeze(-1) * H_prev
+            R_t = torch.matmul(H_tilde.transpose(-1, -2), E_t)    # (B, M, P, R)
+            dZ = Z_t - R_t
+            H_new = H_tilde + torch.matmul(B_t, dZ.transpose(-1, -2))
         else:
             U_t = torch.matmul(B_raw, X_t.transpose(-1, -2))
             H_new = lam_n.unsqueeze(-1) * H_prev + (1.0 - lam_n).unsqueeze(-1) * U_t
@@ -241,6 +276,7 @@ class GatedDeltaNetMIMOCell(nn.Module):
         e_X: torch.Tensor,
         beta_bar: torch.Tensor,
         node_mask_f: torch.Tensor,
+        w_state: Optional[Dict] = None,
     ):
         """
         Pure `@torch.no_grad()` forward pass that also advances exact forward-mode
@@ -287,6 +323,50 @@ class GatedDeltaNetMIMOCell(nn.Module):
             ) * mask4
 
             mem_cache = (B_t, B_inv, sig_beta, beta_tilde, B_sc, H_tilde, dX)
+        elif self.cell_type == "gdn2":
+            B_t, B_inv = _l2norm_n_forward(B_raw)
+            b_raw = F.linear(x_norm, self.W_b.weight.float(), self.W_b.bias.float()).view(B, M, N, R)
+            w_raw = F.linear(x_norm, self.W_w.weight.float(), self.W_w.bias.float()).view(B, M, P, R)
+            sig_b = torch.sigmoid(b_raw)
+            sig_w = torch.sigmoid(w_raw)
+            b_gate = (self.beta_max / float(R)) * sig_b        # (B, M, N, R)
+            w_gate = (1.0 / float(R)) * sig_w                  # (B, M, P, R)
+            E_t = b_gate * B_t                                 # (B, M, N, R)
+            Z_t = w_gate * X_t                                 # (B, M, P, R)
+
+            H_tilde = lam_n.unsqueeze(-1) * H_prev
+            R_t = torch.matmul(H_tilde.transpose(-1, -2), E_t) # (B, M, P, R)
+            dZ = Z_t - R_t
+            H_new = (H_tilde + torch.matmul(B_t, dZ.transpose(-1, -2))) * mask4
+
+            # Exact forward e-prop trace through asymmetric GDN-2 transition A_t = (I - B_t E_t^T) D_t
+            e_dec = lam_n[:, :, :, None, None] * e_X                     # (B, M, N, R, H)
+            e_dec_2d = e_dec.reshape(B, M, N, R * self.H)                # (B, M, N, R*H)
+            proj = torch.matmul(E_t.transpose(-1, -2), e_dec_2d)         # (B, M, R, R*H)
+            corr = torch.matmul(B_t, proj).view(B, M, N, R, self.H)      # (B, M, N, R, H)
+            e_X_carried = (e_dec - corr) * mask5
+            e_X_new = (
+                e_X_carried + B_t[:, :, :, :, None] * x_norm[:, :, None, None, :]
+            ) * mask5
+
+            # Retention-weighted write-gate summary for historical e_X (exact at K=1 and K=2!)
+            if w_state is not None and "w_num" in w_state:
+                w_bar_prev = w_state["w_num"] / w_state["w_den"].clamp(min=1e-6)
+                lam_m = lam_n.mean(dim=-1, keepdim=True).unsqueeze(-1)
+                w_state["w_num"] = (lam_m * w_state["w_num"] + w_gate) * mask4
+                w_state["w_den"] = (lam_m * w_state["w_den"] + 1.0) * mask4
+            else:
+                w_bar_prev = None
+                if w_state is not None:
+                    w_state["w_num"] = w_gate * mask4
+                    w_state["w_den"] = torch.ones_like(w_gate) * mask4
+
+            beta_bar_new = (
+                lam_n.unsqueeze(-1) * beta_bar
+                + (lam_n * (1.0 - lam_n)).unsqueeze(-1) * H_prev
+            ) * mask4
+
+            mem_cache = (B_t, B_inv, sig_b, sig_w, b_gate, w_gate, E_t, H_tilde, dZ, e_X_carried, w_bar_prev)
         else:
             alpha_n = 1.0 - lam_n
             U_t = torch.matmul(B_raw, X_t.transpose(-1, -2))
@@ -380,12 +460,13 @@ class GatedDeltaNetMIMOCell(nn.Module):
 
         # W_X: exact forward e-prop eligibility trace e_X (pure cuBLAS bmm!)
         BM = B * M
-        d_X = torch.bmm(
-            L_H.reshape(BM, N, P).transpose(1, 2),
-            e_X.reshape(BM, N, R * Hdim),
-        ).sum(dim=0).reshape(P * R, Hdim)
-        _accum_grad(self.W_X.weight, d_X)
-        _accum_grad(self.B_X, d_X)
+        if self.cell_type != "gdn2":
+            d_X = torch.bmm(
+                L_H.reshape(BM, N, P).transpose(1, 2),
+                e_X.reshape(BM, N, R * Hdim),
+            ).sum(dim=0).reshape(P * R, Hdim)
+            _accum_grad(self.W_X.weight, d_X)
+            _accum_grad(self.B_X, d_X)
 
         if self.cell_type == "deltanet":
             B_t, B_inv, sig_beta, beta_tilde, B_sc, H_tilde, dX = cache["mem_cache"]
@@ -424,6 +505,74 @@ class GatedDeltaNetMIMOCell(nn.Module):
                 + torch.matmul(L_X_inst, self.B_X.float())
                 + torch.matmul(L_lam, self.B_lam.float())
                 + torch.matmul(L_beta, self.B_beta.float())
+            )
+        elif self.cell_type == "gdn2":
+            (
+                B_t, B_inv, sig_b, sig_w, b_gate, w_gate,
+                E_t, H_tilde, dZ, e_X_carried, w_bar_prev,
+            ) = cache["mem_cache"]
+
+            # Exact local sensitivities through Gated Delta Rule-2:
+            #   H_new = H_tilde + B_t @ (w_gate*X_t - H_tilde^T @ (b_gate*B_t))^T
+            L_dZ = torch.matmul(L_H.transpose(-1, -2), B_t)              # (B, M, P, R)
+            L_X_inst_pr = L_dZ * w_gate                                  # (B, M, P, R)
+            L_X_inst = L_X_inst_pr.flatten(2)                            # (B, M, P*R)
+
+            # W_X: exact instantaneous step + carried asymmetric GDN-2 e-prop trace!
+            d_X = torch.matmul(L_X_inst.reshape(-1, P * R).t(), xn_2d)
+            if w_bar_prev is not None:
+                G = torch.bmm(
+                    L_H.reshape(BM, N, P).transpose(1, 2),
+                    e_X_carried.reshape(BM, N, R * Hdim),
+                ).view(BM, P, R, Hdim)
+                d_X = d_X + (G * w_bar_prev.reshape(BM, P, R, 1)).sum(dim=0).reshape(P * R, Hdim)
+            _accum_grad(self.W_X.weight, d_X)
+            _accum_grad(self.B_X, d_X)
+
+            # Write gate w_t (channel-wise over P x R)
+            L_w_raw = (
+                (L_dZ * cache["X_t"]) * ((1.0 / float(R)) * sig_w * (1.0 - sig_w))
+            ).flatten(2)                                                 # (B, M, P*R)
+
+            # Erase path through R_t = H_tilde^T @ E_t (L_R = -L_dZ)
+            L_H_tilde = L_H - torch.matmul(E_t, L_dZ.transpose(-1, -2))  # (B, M, N, P)
+            L_E = -torch.matmul(H_tilde, L_dZ)                           # (B, M, N, R)
+            L_b_raw = (
+                (L_E * B_t) * ((self.beta_max / float(R)) * sig_b * (1.0 - sig_b))
+            ).flatten(2)                                                 # (B, M, N*R)
+
+            # Key B_t receives both write-direction and erase-direction sensitivities
+            L_B_unit = torch.matmul(L_H, dZ) + L_E * b_gate              # (B, M, N, R)
+            L_B_raw = _l2norm_n_local_signal(L_B_unit, B_t, B_inv).flatten(2)
+
+            L_lam = (L_H_tilde * beta_bar).sum(dim=-1)                   # (B, M, N)
+
+            d_B = torch.matmul(L_B_raw.reshape(-1, N * R).t(), xn_2d)
+            _accum_grad(self.W_B.weight, d_B)
+            _accum_grad(self.B_B, d_B)
+
+            d_b = torch.matmul(L_b_raw.reshape(-1, N * R).t(), xn_2d)
+            _accum_grad(self.W_b.weight, d_b)
+            _accum_grad(self.W_b.bias, L_b_raw.sum(dim=(0, 1)))
+            _accum_grad(self.B_b, d_b)
+
+            d_w = torch.matmul(L_w_raw.reshape(-1, P * R).t(), xn_2d)
+            _accum_grad(self.W_w.weight, d_w)
+            _accum_grad(self.W_w.bias, L_w_raw.sum(dim=(0, 1)))
+            _accum_grad(self.B_w, d_w)
+
+            d_lam = torch.matmul(L_lam.reshape(-1, N).t(), xn_2d)
+            _accum_grad(self.W_lambda.weight, d_lam)
+            _accum_grad(self.W_lambda.bias, L_lam.sum(dim=(0, 1)))
+            _accum_grad(self.B_lam, d_lam)
+
+            L_xn = (
+                torch.matmul(L_C, self.B_C.float())
+                + torch.matmul(L_B_raw, self.B_B.float())
+                + torch.matmul(L_X_inst, self.B_X.float())
+                + torch.matmul(L_lam, self.B_lam.float())
+                + torch.matmul(L_b_raw, self.B_b.float())
+                + torch.matmul(L_w_raw, self.B_w.float())
             )
         else:
             B_raw, alpha_n, _U_t = cache["mem_cache"]
@@ -467,7 +616,7 @@ class AmadeusLagrangeKakuro(nn.Module):
         "B_head", "B_run_head",
         "B_c_msg0", "B_c_msg2", "B_r_msg0", "B_r_msg2",
         "B_r2c",
-        "B_mlp0", "B_mlp2", "B_out", "B_C", "B_B", "B_X", "B_lam", "B_beta",
+        "B_mlp0", "B_mlp2", "B_out", "B_C", "B_B", "B_X", "B_lam", "B_beta", "B_b", "B_w",
     })
 
     def __init__(
@@ -959,6 +1108,8 @@ class AmadeusLagrangeKakuro(nn.Module):
         e_X_c = torch.zeros((B, M, N, Rk, Hc), dtype=torch.float32, device=device)
         bbar_r = torch.zeros((B, R, N, P), dtype=torch.float32, device=device)
         bbar_c = torch.zeros((B, M, N, P), dtype=torch.float32, device=device)
+        w_state_r = {} if self.cell_type == "gdn2" else None
+        w_state_c = {} if self.cell_type == "gdn2" else None
         nu_r = torch.zeros((B, R, 1), dtype=torch.float32, device=device)
 
         inc_mean = inc / rl_f.unsqueeze(-1)  # (B, R, M)
@@ -1037,7 +1188,7 @@ class AmadeusLagrangeKakuro(nn.Module):
             u_r = (z_r_norm + F.linear(rmsg_h, w_rmsg2, b_rmsg2)) * run_mask_f.unsqueeze(-1)
 
             z_r, H_r, e_X_r, bbar_r, r_cache = self.run_mimo.forward_with_traces(
-                u_r, H_r, e_X_r, bbar_r, run_mask_f
+                u_r, H_r, e_X_r, bbar_r, run_mask_f, w_state=w_state_r
             )
 
             z_r_out_norm, zr_unit_out, zr_inv_out = _rmsnorm_forward_parts(z_r, self.norm_r_out.weight)
@@ -1067,7 +1218,7 @@ class AmadeusLagrangeKakuro(nn.Module):
             u_c = (z_c_norm + F.linear(cmsg_h, w_cmsg2, b_cmsg2)) * cell_mask_f.unsqueeze(-1)
 
             z_c, H_c, e_X_c, bbar_c, c_cache = self.cell_mimo.forward_with_traces(
-                u_c, H_c, e_X_c, bbar_c, cell_mask_f
+                u_c, H_c, e_X_c, bbar_c, cell_mask_f, w_state=w_state_c
             )
 
             z_c_out_norm, zc_unit_out, zc_inv_out = _rmsnorm_forward_parts(z_c, self.norm_c_out.weight)
@@ -1313,6 +1464,8 @@ class AmadeusLagrangeKakuro(nn.Module):
         e_X_c = torch.zeros((B, M, N, Rk, Hc), dtype=torch.float32, device=device)
         bbar_r = torch.zeros((B, R, N, P), dtype=torch.float32, device=device)
         bbar_c = torch.zeros((B, M, N, P), dtype=torch.float32, device=device)
+        w_state_r = {} if self.cell_type == "gdn2" else None
+        w_state_c = {} if self.cell_type == "gdn2" else None
         nu_r = torch.zeros((B, R, 1), dtype=torch.float32, device=device)
         inc_mean = inc / rl_f.unsqueeze(-1)
 
@@ -1363,7 +1516,7 @@ class AmadeusLagrangeKakuro(nn.Module):
             u_r = (z_r_norm + F.linear(rmsg_h, w_rmsg2, b_rmsg2)) * run_mask_f.unsqueeze(-1)
 
             z_r, H_r, e_X_r, bbar_r, r_cache = self.run_mimo.forward_with_traces(
-                u_r, H_r, e_X_r, bbar_r, run_mask_f
+                u_r, H_r, e_X_r, bbar_r, run_mask_f, w_state=w_state_r
             )
 
             z_r_out_norm, zr_unit_out, zr_inv_out = _rmsnorm_forward_parts(z_r, self.norm_r_out.weight)
@@ -1393,7 +1546,7 @@ class AmadeusLagrangeKakuro(nn.Module):
             u_c = (z_c_norm + F.linear(cmsg_h, w_cmsg2, b_cmsg2)) * cell_mask_f.unsqueeze(-1)
 
             z_c, H_c, e_X_c, bbar_c, c_cache = self.cell_mimo.forward_with_traces(
-                u_c, H_c, e_X_c, bbar_c, cell_mask_f
+                u_c, H_c, e_X_c, bbar_c, cell_mask_f, w_state=w_state_c
             )
 
             z_c_out_norm, zc_unit_out, zc_inv_out = _rmsnorm_forward_parts(z_c, self.norm_c_out.weight)

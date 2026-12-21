@@ -214,3 +214,38 @@ All 4 variants trained apples-to-apples under **100% Zero-Backprop** (`2,400` bo
 
 * **Checkpoint**: `checkpoints/amadeus_lagrange_kakuro_online_c2_cls.safetensors` (`279,334` clean FP32 params, `1.09 MB`).
 * **Scientific takeaway**: True **Complementary Learning Systems (CLS)** — pairing **System 2 → System 1 verifier-only discovery** with **label-free hippocampal replay** and **100% Zero-Backprop `e-prop`** — enabled genuine streaming online generalization onto an unseen board size (`9×9`: `+3.4%` to `+5.3%`, `9×9` Hard nearly doubled `13.2% → 23.7%`) with **literally `0.0%` catastrophic forgetting** (`368/450 → 368/450`) and zero ground-truth labels!
+
+---
+
+## Extreme Zero-Shot OOD Stress Test: `10×10` Kakuro (`data/bench_10x10_ood.txt` — `0 Easy / 60 Medium / 40 Hard`)
+
+Two full grid sizes beyond `5×5–8×8` training (`100` unique `10×10` boards, zero Easy boards, Native Rust AVX2+FMA, 8 threads uncontended):
+
+| Mode (`100` `10×10` OOD Boards: `60 M / 40 H`) | **`v2_eprop_8k` (100% ZeroBP)** | **`online_c2_cls` (ZeroBP + 38 Unlab `9×9` CLS)** | **`v2_bptt_8k` (Exact BPTT)** | ZeroBP / BPTT |
+| :--- | :---: | :---: | :---: | :---: |
+| Fixed `K=64` *(no EE)* | `20.0%` (`78.9%c`) [`M:26.7% H:10.0%`] | **`22.0%` (`79.9%c`)** [`M:30.0% H:10.0%`] | `35.0%` (`83.2%c`) | `62.9%` |
+| Fixed `K=96` *(no EE, 6× train depth)* | `21.0%` (`78.7%c`) *(zero drift!)* | `21.0%` (`79.5%c`) | `35.0%` (`83.4%c`) *(zero drift!)* | `60.0%` |
+| **`1-Shot K=64 --early-exit`** | `24.0%` (`79.1%c`) [`H:12.5%`] | **`25.0%` (`80.0%c`)** [`M:35.0% H:10.0%`] | `37.0%` (`83.4%c`) [`H:20.0%`] | `67.6%` |
+| **`1-Shot K=96 --early-exit`** | `25.0%` (`78.9%c`) [`H:12.5%`] | **`25.0%` (`79.8%c`)** [`M:35.0% H:10.0%`] | `38.0%` (`83.6%c`) [`H:22.5%`] | `65.8%` |
+| **`Bifurcate(r=2, K=64+32)`** | **`41.0%` (`81.2%c`)** [`M:53.3% H:22.5%`, `E_true:71.4%`] | `38.0%` (`82.0%c`) [`M:50.0% H:20.0%`] | **`54.0%` (`85.7%c`)** [`M:71.7% H:27.5%`] | `75.9%` |
+| **`Iter(1cell, g=nu:0.10) K=16-EE`** | `43.0%` (`80.3%c`) [`H:20.0%`] | **`44.0%` (`82.7%c`)** [**`H:25.0%`** *(beats BPTT!)*] | `46.0%` (`82.9%c`) [`H:22.5%`] | **`95.7%`** |
+| **`RevIter(g=nu, maxR=8, spk=0.0)`** | `48.0%` [`M:63.3% H:25.0%`] | **`49.0%`** [`M:63.3% H:27.5%`] | `51.0%` [`M:65.0% H:30.0%`] | **`96.1%`** |
+
+* **Key `10×10` findings**:
+  1. **Zero-shot forward transfer of Online CLS**: `online_c2_cls`'s 38 label-free `9×9` updates transferred forward to unseen `10×10` (`+2.0%` fixed `K=64`, `+1.0%` `K=64-EE`, `+2.4%` cell acc and `+5.0%` Hard on `Iter(1cell, g=nu)` — **beating Exact BPTT on `10×10` Hard `25.0%` vs `22.5%`**, and reaching **`49.0%` vs `51.0%`** on `RevIter`!).
+  2. **Zero fixed-point drift all the way to `K=96` (6× training depth)** on both ZeroBP and BPTT.
+  3. **Bifurcation scales dramatically on huge grids**: On BPTT, `Bifurcate(r=2)` hit **`54.0%` (`71.7%` Medium)** — beating both `Iter(1cell)` (`46.0%`) and `RevIter` (`51.0%`) at `2.2–2.6×` higher speed!
+
+---
+
+## H-KAKURO-8 Ablation: Gated DeltaNet-2 (`arXiv:2605.22791v2`) under 100% Zero-Backprop
+
+Tested decoupling our scalar rank gate $\tilde\beta_{t,r}$ into Gated DeltaNet-2's channel-wise erase gate $b_t \in (0, \beta_{\max}/R)^{N\times R}$ and bounded channel-wise write gate $w_t \in (0, 1/R)^{P\times R}$ under exact `@torch.no_grad()` `e-prop` (`run_gdn2_ablation.py`, identical `2,400`-board / `300`-step / `seed=42` protocol as `run_v3_ablations.py`):
+
+| Variant (`300` ZeroBP Steps, `seed=42`) | Params | `K=8` `cell_mimo` cos | `Val16` | `Val48` | `Bench48` | `Bench64` | `Hard(91)` | `9×9(150)` | `10×10` | `z@48` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`v3_abl_base` (`deltanet b=1.0`)** | `279,334` | **`+0.906`** | **37.2%** | **52.2%** | **37.7%** | **38.0%** (`77.3%c`) | **6.6% (6)** | 8.0% (12) | **5.0%** | `1.50` |
+| **`gdn2_b10` (`b∈[0,1], w∈[0,1]`)** | `285,154` | `+0.701` | **37.2%** | 50.2% | 33.5% | 34.5% (`76.3%c`) | 2.2% (2) | **8.0% (12)** | 0.0% | **`1.46`** |
+| **`gdn2_b20` (`b∈[0,2], w∈[0,1]`)** | `285,154` | `+0.696` | 36.5% | 51.2% | 34.2% | 36.0% (`76.4%c`) | 5.5% (5) | **8.0% (12)** | 2.0% | **`1.46`** |
+
+* **Takeaway (All 3 Variants at Full 20/20 Epochs)**: **H8a** (exact `K=1` math: **`+1.00000`, `0.17°`**) and **H8c's decoupled-reflection thesis within GDN-2** are **confirmed** (`gdn2_b20` stayed rock-stable at `z@48 = 1.46` and beat `gdn2_b10` on `Val48 +1.0%`, `Bench64 +1.5%`, `Hard 5.5% vs 2.2%`, and `10×10 2.0% vs 0.0%`). However, against our scalar-$\beta$ ZeroBP baseline (`v3_abl_base`), **H8b/H8c are falsified on Kakuro ZeroBP** (`38.0%` vs `36.0%` `Bench64`, `6.6%` vs `5.5%` `Hard`, `5.0%` vs `2.0%` `10×10`): expanding `2` scalar gates to `96` instantaneous-only channel gates dropped `cell_mimo` `K=8` alignment (`+0.906 → +0.696`), hurting deep fixed-point extrapolation where per-cell matrices already have low KV superposition. Clean `deltanet(beta_max=1.0)` remains our undefeated Zero-Backprop Kakuro backbone.

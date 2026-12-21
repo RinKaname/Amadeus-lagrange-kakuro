@@ -22,6 +22,8 @@ use std::time::Instant;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
+mod game_server;
+
 // =====================================================================
 // Model Geometry (AmadeusLagrangeKakuro default: 279,334 clean params)
 // =====================================================================
@@ -1756,6 +1758,9 @@ fn main() {
     let mut bifurcate = false;
     let mut bifurcate_rounds = 1usize;
     let mut branch_steps = 32usize;
+    let mut serve_port: u16 = 0;
+    let mut ckpt_dir = String::from("checkpoints");
+    let mut html_path = String::from("game/index.html");
 
     let mut i = 1;
     while i < args.len() {
@@ -1779,9 +1784,17 @@ fn main() {
             "--bifurcate" => { bifurcate = true; }
             "--bifurcate-rounds" => { i += 1; bifurcate_rounds = args[i].parse().unwrap(); }
             "--branch-steps" => { i += 1; branch_steps = args[i].parse().unwrap(); }
+            "--serve" => { i += 1; serve_port = args[i].parse().unwrap(); }
+            "--ckpt-dir" => { i += 1; ckpt_dir = args[i].clone(); }
+            "--html" => { i += 1; html_path = args[i].clone(); }
             _ => {}
         }
         i += 1;
+    }
+
+    if serve_port > 0 {
+        game_server::run_server(serve_port, &ckpt_dir, &html_path);
+        return;
     }
 
     let weights = ModelWeights::load(&ckpt, beta_max);

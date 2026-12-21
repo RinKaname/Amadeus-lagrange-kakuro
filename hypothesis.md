@@ -50,6 +50,18 @@ This document tracks **core architectural hypotheses**, **falsification criteria
 * **Hypothesis**: Because the model uses zero grid-coordinate embeddings (pure Variable ↔ Factor bipartite graph), a checkpoint trained exclusively on smaller boards (e.g., 5×5–6×6 or 6×6–7×7) will generalize zero-shot to larger unseen boards (e.g., 8×8–9×9) with accuracy improving as test-time steps $K$ increase (`K=16 -> 32 -> 64`).
 * **Falsification**: If 8×8–9×9 zero-shot solve rate collapses to `< 10%` even on Combinatorial-solvable boards with `K=64`, then run-length distribution shift or message scaling needs length-invariant normalization.
 
+### H-KAKURO-8: Gated DeltaNet-2 (`arXiv:2605.22791v2`) — Decoupled Channel-Wise Erase & Write under Exact Zero-Backprop `e-prop`
+* **Motivation**: Our current `v2` cell (`cell_type="deltanet"`) already uses KDA-style channel-wise decay $\lambda_n \in (0, 1)^N$, but ties erase and write to a single scalar per MIMO rank $\tilde\beta_{t,r} \in (0, \beta_{\max}/R)$. Raising $\beta_{\max} > 1$ in `v1` inflated write magnitudes and hurt fixed-point extrapolation, forcing us to cap $\beta_{\max} = 1.0$ (purely nonnegative transition eigenvalues). **Gated DeltaNet-2** (Hatamizadeh, Choi, Kautz, 2026) decouples the active edit into:
+  $$H_t = \bigl(I - B_t (b_t \odot B_t)^\top\bigr)\operatorname{diag}(\lambda_t) H_{t-1} + B_t (w_t \odot X_t)^\top$$
+  with a **channel-wise erase gate** $b_t \in (0, \beta_{\max}/R)^{N \times R}$ (allowing $\beta_{\max} = 2.0$ reflection / negative eigenvalues strictly on the transition!) and a **bounded channel-wise write gate** $w_t \in (0, 1/R)^{P \times R}$.
+* **Hypotheses**:
+  1. **H8a (Exact ZeroBP Compatibility)**: Propagating `e_X` through the asymmetric GDN-2 transition $A_t = (I - B_t E_t^\top) D_t$ (`E_t = b_t ⊙ B_t`) with exact instantaneous `w_t` write sensitivity + retention-averaged `w_bar` historical trace preserves exact 1-step gradient match (`K=1 cos > 0.999` with `B = W`) and strong multi-step `K=8` alignment (`cos > 0.65`) with zero autograd and zero weight transport.
+  2. **H8b (Contractive Decoupled Erase/Write, `gdn2 b_max=1.0`)**: Decoupling channel-wise erase (`b_t ∈ [0, 1/R]`) from channel-wise write (`w_t ∈ [0, 1/R]`) reduces cross-constraint memory interference between intersecting H and V runs, improving `Bench600 K=48-EE` solve rate, `Hard (Non-AC-3)`, and zero-shot `9×9 OOD` over our undefeated `v2` scalar-$\beta$ baseline (`v3_abl_base`) under identical 300-step Zero-Backprop training.
+  3. **H8c (Reflection-Capable Decoupled Erase, `gdn2 b_max=2.0, w_max=1.0`)**: Allowing **only** the erase gate $b_t$ to reach `[0, 2/R]` while keeping the write gate $w_t \in [0, 1/R]$ enables sign-flip / swap transitions (like GDN-2 Appendix I's `+21.8%` jump on $S_3$ permutation state tracking) to break Non-AC-3 Box parity cycles **without** causing the `z_rms` fixed-point blowup seen in tied `deltanet(beta_max=1.5)`.
+* **Falsification Criteria**:
+  * **H8a** is falsified if `K=1` (`B=W`) gradient cosine `< 0.999` on `cell_mimo` or `K=8` global alignment drops below `0.50`.
+  * **H8b / H8c** are falsified if, on the exact controlled `2,400`-board / `300`-step ZeroBP ablation (`seed=42`, same protocol as `run_v3_ablations.py`), neither `gdn2(b=1.0)` nor `gdn2(b=2.0)` beats `deltanet(b=1.0)` on `Bench600 K=48-EE` overall solve rate OR `Hard` / `9×9 OOD` without destabilizing `z@48` (`z@48 > 4.0`).
+
 ---
 
 ## Experimental Log
@@ -231,3 +243,27 @@ All 4 variants trained under **identical conditions**: 100% Zero-Backprop (`torc
   * **Exp C2 (`online_c2_cls` — Online S2→S1 + Label-Free Hippocampal Replay / CLS)**: **STRONGLY PROVEN!** After just `38` label-free online ZeroBP updates (`cos(B, W) = +0.988`, `z@48 = 2.34`):
     * **GPU `K=64-EE`**: **`71.7% (430/600)`** | **`InDist 6–8: 81.8% (368/450 — 0.0% forgetting!)`** | **`9×9 OOD: 41.3% (+4.0%)`** | **`9×9 Hard: 23.7% (+10.5%, nearly 2×!)`**.
     * **Native Rust AVX2+FMA (8T)**: `K=64-EE` **`71.5% (429/600, 9×9: 40.7%, 7×7: 81.3%) @ 56.5 ms/b`**, `Bifurcate(r=2)` **`78.8% (473/600, 9×9: 51.3%, energy_picks_true: 77.9%)`**, `Iter(1cell, g=nu)` **`81.3% (9×9: 60.7%)`**, `RevIter` **`83.0% (Hard: 58.2%, 9×9: 63.3%)`**.
+
+---
+
+### Run 7: H-KAKURO-8 — Gated DeltaNet-2 (`arXiv:2605.22791v2`) Controlled Zero-Backprop Ablation (`run_gdn2_ablation.py`, 2026-12-21)
+
+* **Verification (`verify_zerobp.py`) — `H8a` CONFIRMED**:
+  * Strict `@torch.no_grad()` isolation: PASS (zero autograd graph).
+  * `K=1` exact math check (`B=W`): `gdn2(b=1.0)` and `gdn2(b=2.0)` both hit **`Global cos = +1.00000 (0.17°)`** (`cell_mimo: +1.0000`, `run_mimo: +0.9984`), `K=64` finite (`z_rms = 1.218 / 1.217`), `.safetensors` reload `diff = 0.00e+00`.
+  * **Crucial Multi-Step Diagnostic Caught**: At `K=8` (pure local Weight Mirroring `cos(B,W) = +0.993`), `gdn2` achieved strong global cosine (`+0.7259 / +0.7257` vs `deltanet`'s `+0.7343`) and higher `run_mimo` (`+0.654` vs `+0.601`), **but `cell_mimo` multi-step alignment dropped from `+0.906` (`deltanet`) to `+0.701 / +0.696` (`gdn2`)** because the `96` channel-wise erase/write gate outputs (`W_b`, `W_w`) receive only instantaneous 1-step local credit (no temporal gate traces `e_b`, `e_w`) and `e_X` approximates past channel-wise `w_t` via `w_bar` for `k ≥ 3`.
+* **Controlled Ablation (`2,400` boards `5×5–8×8`, `300` ZeroBP steps, `seed=42`, `lr=1.8e-3`, `K=16`, `recycle=4..16`)**:
+
+| Variant | Clean Params | `Val16` | `Val48` | `Bench48` | `Bench64` | `Cell64` | `Hard (91)` | `9×9 (150)` | `10×10 (100)` | `z@48` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`v3_abl_base` (`deltanet b=1.0`)** | `279,334` | **37.2%** | **52.2%** | **37.7%** | **38.0%** | **77.3%** | **6.6% (6)** | 8.0% (12) | **5.0% (66.4%c)** | `1.50` |
+| **`gdn2_b10` (`b∈[0,1], w∈[0,1]`)** | `285,154` | **37.2%** | 50.2% | 33.5% | 34.5% | 76.3% | 2.2% (2) | **8.0% (12)** | 0.0% (64.8%c) | **`1.46`** |
+| **`gdn2_b20` (`b∈[0,2], w∈[0,1]`)** | `285,154` | 36.5% | 51.2% | 34.2% | 36.0% | 76.4% | 5.5% (5) | **8.0% (12)** | 2.0% (64.0%c) | **`1.46`** |
+
+* **Verdict on `H-KAKURO-8` (All 3 Variants at Full 20/20 Epochs, 300 ZeroBP Steps)**:
+  * **`H8a` (Exact ZeroBP math)**: **CONFIRMED** (`K=1 cos = +1.00000`, `0.17°`).
+  * **`H8c` vs. `H8b` (Decoupled Reflection `b∈[0,2], w∈[0,1]` vs. `b∈[0,1], w∈[0,1]`)**: **CONFIRMED WITHIN GDN-2** — keeping $w_t \in [0, 1]$ completely eliminated `beta_max=2.0` instability (`z@48 = 1.46`, tighter than `v3_abl_base`'s `1.50`), and `gdn2_b20` beat `gdn2_b10` on every deep/hard metric (`Val48: +1.0%`, `Bench64: +1.5%`, `Hard: 5.5% vs 2.2% [2.5×]`, `10×10: 2.0% vs 0.0%`).
+  * **`H8b / H8c` vs. `v2` Scalar DeltaNet (`v3_abl_base`) under 100% ZeroBP `e-prop` on Kakuro**: **FALSIFIED**. `v3_abl_base` still beat the best GDN-2 variant (`gdn2_b20`) across the board (`Val48: 52.2% vs 51.2%`, `Bench64: 38.0% vs 36.0%`, `Hard: 6.6% vs 5.5%`, `10×10: 5.0% vs 2.0%`).
+  * **Root Cause (Mechanistic Discovery)**:
+    1. **ZeroBP gate-credit bottleneck**: Replacing `2` scalar $\beta$ outputs with `96` channel-wise erase/write gate outputs (`W_b`, `W_w`) without full BPTT gate-aware backward (`Sec. 3.4` of GDN-2) lowered `cell_mimo` `K=8` multi-step alignment from `+0.906 → +0.701`, hurting deep fixed-point extrapolation (`K=48–64`).
+    2. **Low KV-superposition regime**: In a bipartite Kakuro graph, each cell already owns a dedicated `16×32` state matrix $H_i$ (unlike 4K-token sequence LMs cramming hundreds of keys into one shared matrix state). Thus scalar-gated `deltanet(beta_max=1.0)` stays our undefeated Zero-Backprop Kakuro champion, while `gdn2` remains most promising for **long-sequence / multi-key retrieval LMs** (especially with BPTT or explicit gate traces).

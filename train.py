@@ -493,7 +493,7 @@ if __name__ == "__main__":
     parser.add_argument("--probe-align", action="store_true")
     parser.add_argument("--hidden-dim", type=int, default=DEFAULT_KAKURO_CONFIG["hidden_dim"])
     parser.add_argument("--run-dim", type=int, default=DEFAULT_KAKURO_CONFIG["run_dim"])
-    parser.add_argument("--cell-type", choices=["deltanet", "ema"], default=DEFAULT_KAKURO_CONFIG["cell_type"])
+    parser.add_argument("--cell-type", choices=["deltanet", "gdn2", "ema"], default=DEFAULT_KAKURO_CONFIG["cell_type"])
     parser.add_argument("--beta-max", type=float, default=DEFAULT_KAKURO_CONFIG["beta_max"])
     parser.add_argument("--no-lagrange", action="store_true", help="Ablation: disable explicit Lagrange dual accumulator nu_r")
     parser.add_argument("--tag", default="", help="Optional checkpoint suffix tag for ablations")
