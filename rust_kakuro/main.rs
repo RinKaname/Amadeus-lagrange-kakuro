@@ -1809,7 +1809,9 @@ pub(crate) fn solve_board_repair(
     let r = b.r;
     let mut fixed = init_fixed.to_vec();
     let mut forbidden = vec![0u16; m];
-    let mut seen_states: Vec<Vec<u8>> = Vec::new();
+    let mut seen_pairs: Vec<(Vec<u8>, Vec<u16>)> = Vec::new();
+    let mut seen_fixed: Vec<Vec<u8>> = Vec::new();
+    let mut tabu_step = 0usize;
     let mut total_steps = 0usize;
     let mut last_preds = vec![1u8; m];
     let mut last_nu = vec![0.0f32; r];
@@ -1830,7 +1832,10 @@ pub(crate) fn solve_board_repair(
         if round == max_rounds {
             break;
         }
-        seen_states.push(fixed.clone());
+        seen_pairs.push((fixed.clone(), forbidden.clone()));
+        if !seen_fixed.iter().any(|s| s == &fixed) {
+            seen_fixed.push(fixed.clone());
+        }
 
         // Pure Rule Checker: mark each run valid iff sum == rt AND all digits distinct!
         let mut r_sum = vec![0usize; r];
@@ -1858,13 +1863,16 @@ pub(crate) fn solve_board_repair(
             run_ok[rid] = !r_dup[rid] && r_sum[rid] == b.rt[rid];
         }
 
-        // Cell confidence (optional gate for keeping)
+        // Cell confidence + Lagrange pressure score
         let mut cell_conf = vec![1.0f32; m];
+        let mut cell_trust = vec![1.0f32; m];
         for i in 0..m {
             let mut pr = [0.0f32; 9];
             softmax9(&out.logits[i], &mut pr);
             let d = (last_preds[i].clamp(1, 9) - 1) as usize;
             cell_conf[i] = pr[d];
+            let nu_p = last_nu[b.h_run[i]].abs() + last_nu[b.v_run[i]].abs();
+            cell_trust[i] = pr[d] - 0.15 * nu_p;
         }
 
         // Keep ONLY cells where BOTH h_run and v_run are 100% rule-valid (and >= conf_keep)!
@@ -1877,43 +1885,54 @@ pub(crate) fn solve_board_repair(
             }
         }
 
-        // Pure rule-only loop-breaker & contradiction guard:
-        // 1. If next_fixed repeats an already-seen state (without contradiction) and ban_on_loop is on,
-        //    keep the good cells and ban the failed digit on the lowest-confidence broken cell!
-        // 2. If a contradiction occurs (false kept loop) or banning exhausted options, clear bans & widen 1 hop.
-        let (_, contra_base) = compute_dynamic_legal_forbid(b, &next_fixed, &forbidden_none, tables);
-        let is_repeat = next_fixed == fixed || seen_states.iter().any(|s| s == &next_fixed);
-        let mut did_ban = false;
-
-        if ban_on_loop && !contra_base && is_repeat {
-            let mut best_ci = usize::MAX;
-            let mut best_conf = f32::INFINITY;
-            for i in 0..m {
-                if next_fixed[i] == 0 && init_fixed[i] == 0 {
-                    let d = last_preds[i] as usize;
-                    if d >= 1 && d <= 9 {
-                        let bit = 1u16 << (d - 1);
-                        if (forbidden[i] & bit) == 0 && cell_conf[i] < best_conf {
-                            let mut try_forb = forbidden.clone();
-                            try_forb[i] |= bit;
-                            let (_, c_try) = compute_dynamic_legal_forbid(b, &next_fixed, &try_forb, tables);
-                            if !c_try {
-                                best_conf = cell_conf[i];
-                                best_ci = i;
-                            }
-                        }
-                    }
-                }
-            }
-            if best_ci != usize::MAX {
-                let d = last_preds[best_ci] as usize;
-                forbidden[best_ci] |= 1u16 << (d - 1);
-                did_ban = true;
+        // Clear bans only on cells that are now kept fixed
+        for i in 0..m {
+            if next_fixed[i] > 0 {
+                forbidden[i] = 0;
             }
         }
 
-        if !did_ban && widen_on_stall && (contra_base || is_repeat) {
+        // Pure rule-only Tabu loop-breaker & contradiction guard:
+        // NEVER wipe `forbidden` unless a hard contradiction occurs, and NEVER revisit an already-seen (fixed, forbidden) pair!
+        let (_, contra_base) = compute_dynamic_legal_forbid(b, &next_fixed, &forbidden_none, tables);
+        let (_, contra_with_forb) = compute_dynamic_legal_forbid(b, &next_fixed, &forbidden, tables);
+        if contra_with_forb && !contra_base {
             forbidden.fill(0);
+        }
+        let is_repeat_pair = seen_pairs.iter().any(|(sf, sb)| sf == &next_fixed && sb == &forbidden);
+        let is_repeat_fixed = next_fixed == fixed || seen_fixed.iter().any(|sf| sf == &next_fixed);
+        let mut resolved_state = !contra_base && !is_repeat_pair && !is_repeat_fixed;
+
+        // 1. Try persistent digit-ban on the lowest-confidence broken cell FIRST (preserves good cells!)
+        if !resolved_state && ban_on_loop && !contra_base {
+            let mut cands: Vec<usize> = (0..m)
+                .filter(|&i| next_fixed[i] == 0 && init_fixed[i] == 0)
+                .collect();
+            cands.sort_by(|&a, &c| cell_trust[a].partial_cmp(&cell_trust[c]).unwrap_or(std::cmp::Ordering::Equal));
+            for ci in cands {
+                let d = last_preds[ci] as usize;
+                if d < 1 || d > 9 {
+                    continue;
+                }
+                let bit = 1u16 << (d - 1);
+                if (forbidden[ci] & bit) != 0 {
+                    continue;
+                }
+                let mut try_forb = forbidden.clone();
+                try_forb[ci] |= bit;
+                let (_, c_try) = compute_dynamic_legal_forbid(b, &next_fixed, &try_forb, tables);
+                if !c_try && !seen_pairs.iter().any(|(sf, sb)| sf == &next_fixed && sb == &try_forb) {
+                    forbidden = try_forb;
+                    resolved_state = true;
+                    break;
+                }
+            }
+        }
+
+        // 2. If still contradicted or all bans on this kept set were already tried,
+        //    use rotating Tabu erasure over kept cells so we NEVER ping-pong 28 <-> 26!
+        if !resolved_state && widen_on_stall {
+            tabu_step += 1;
             let mut adj_bad = vec![false; r];
             for i in 0..m {
                 let h = b.h_run[i];
@@ -1931,23 +1950,46 @@ pub(crate) fn solve_board_repair(
                     widened[i] = next_fixed[i];
                 }
             }
-            let (_, contra2) = compute_dynamic_legal_forbid(b, &widened, &forbidden_none, tables);
-            if contra2 || widened == fixed {
-                let mut kept_idx: Vec<usize> = (0..m)
-                    .filter(|&i| init_fixed[i] == 0 && widened[i] > 0)
-                    .collect();
-                kept_idx.sort_by(|&a, &c| cell_conf[a].partial_cmp(&cell_conf[c]).unwrap_or(std::cmp::Ordering::Equal));
-                let drop_n = ((kept_idx.len() + 2) / 3).max(1).min(kept_idx.len());
-                for &ci in kept_idx.iter().take(drop_n) {
-                    widened[ci] = 0;
-                }
+            // Only clear bans on contradiction; otherwise keep tabu digit memory!
+            if contra_base {
+                forbidden.fill(0);
             }
-            next_fixed = widened;
-        } else if !is_repeat && !contra_base {
-            // New progress made — clear stale bans on newly kept cells
-            for i in 0..m {
-                if next_fixed[i] > 0 {
-                    forbidden[i] = 0;
+            let (_, cw) = compute_dynamic_legal_forbid(b, &widened, &forbidden, tables);
+            let w_seen = seen_pairs.iter().any(|(sf, sb)| sf == &widened && sb == &forbidden);
+            if !cw && !w_seen && widened != fixed {
+                next_fixed = widened;
+            } else {
+                // Rotating Tabu drop on kept cells sorted by lowest trust (breaks 2x2 false swaps!)
+                let mut kept_idx: Vec<usize> = (0..m)
+                    .filter(|&i| init_fixed[i] == 0 && next_fixed[i] > 0)
+                    .collect();
+                kept_idx.sort_by(|&a, &c| cell_trust[a].partial_cmp(&cell_trust[c]).unwrap_or(std::cmp::Ordering::Equal));
+                let mut found_fresh = false;
+                if !kept_idx.is_empty() {
+                    // Try dropping a rotating window of kept cells (size grows gently with tabu_step)
+                    let klen = kept_idx.len();
+                    let base_drop = ((tabu_step + 1) / 2).clamp(1, (klen / 2).max(1));
+                    for shift in 0..klen {
+                        let mut cand = next_fixed.clone();
+                        for j in 0..base_drop {
+                            let ci = kept_idx[(shift + tabu_step - 1 + j) % klen];
+                            cand[ci] = 0;
+                        }
+                        let (_, cc) = compute_dynamic_legal_forbid(b, &cand, &forbidden, tables);
+                        if !cc && !seen_pairs.iter().any(|(sf, sb)| sf == &cand && sb == &forbidden) {
+                            next_fixed = cand;
+                            found_fresh = true;
+                            break;
+                        }
+                    }
+                }
+                if !found_fresh {
+                    // Last resort: drop the lowest-trust half of kept cells + clear stale bans
+                    forbidden.fill(0);
+                    let drop_n = ((kept_idx.len() + 1) / 2).max(1).min(kept_idx.len());
+                    for &ci in kept_idx.iter().take(drop_n) {
+                        next_fixed[ci] = 0;
+                    }
                 }
             }
         }

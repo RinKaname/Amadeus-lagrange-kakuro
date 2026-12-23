@@ -249,11 +249,11 @@ Initialize `fixed = [0; M]`. For round $t = 1 \dots R_{\max}$:
    * For every cell $i$:
      * **Keep** `next_fixed[i] = y_hat[i]` iff `run_ok[h(i)] && run_ok[v(i)]` (and optionally $p_i \ge c_{\text{keep}}$).
      * **Erase** `next_fixed[i] = 0` for every cell touching ANY violated run.
-   * **Repeat-Loop Digit-Ban + Contradiction Widen (Pure Rules Only, `R_max = 10`)**: Track visited `fixed` states and a per-cell `forbidden` digit bitmask (fed through `compute_dynamic_legal_forbid`). When `next_fixed` repeats an already-seen state (without contradiction), instead of throwing away valid kept cells, ban the failed digit `last_preds[i]` on the lowest-confidence erased cell touching a violated run so the next neural try explores a different assignment. Only if a contradiction occurs (`contra == true`) or no ban candidates remain, clear `forbidden` and widen the erasure by 1 hop (dropping runs adjacent to violated runs) to escape locally-valid false loops.
+   * **Tabu Repeat-Loop Digit-Ban + Rotating Widen (Pure Rules Only, `R_max = 10`)**: Track every visited `(fixed, forbidden)` state pair (`seen_pairs`) and a persistent per-cell `forbidden` digit bitmask (fed through `compute_dynamic_legal_forbid`). Never wipe `forbidden` on widen unless a hard contradiction (`contra == true`) forces erasing a false kept loop. When `(next_fixed, forbidden)` repeats a seen pair, first add a persistent ban on the lowest-confidence erased cell's failed digit (`last_preds[i]`); if still seen or contradicted, rotate a progressive Tabu drop over the lowest-confidence / highest-Lagrange-pressure kept cells so no two tries ever ping-pong between the same pair of states.
 4. Set `fixed = next_fixed` and repeat.
 
 ### 10.2 Scientific Evaluation Contract & Verified 700-Board Results (`12T` Native Rust AVX2+FMA)
 * **Strict Zero-Leakage**: `b.sol` is NEVER read inside `solve_board_repair`; the rule checker ONLY erases violated runs (never writes a single digit).
-* **Verified Winner**: `Repair(R=10, K=48, c=0.00, widen, ban)` (10 tries, pure rule-valid keep + repeat-loop digit-ban + 1-hop contradiction widen):
-  * **`online_c2_cls` (ZeroBP)**: `Bench600`: **`71.5% → 80.3% (482/600, +8.8%!, Hard 57.1%, 9×9 56.7%, 37.1 ms/b — beats B=2 78.8% at 3× speed!)`**; **`10×10 OOD`**: **`25.0% → 39.0%–40.0% (+14–15 boards, Hard 22.5%)`**.
-  * **`v2_bptt_8k` (BPTT)**: `Bench600`: **`78.0% → 83.8% (503/600, 9×9 59.3%, Hard 62.6%, 30.6 ms/b)`**; **`10×10 OOD`**: **`37.0% → 49.0%–50.0% (Hard 37.5% — new overall 10×10 Hard record!)`**.
+* **Verified Winner**: `Tabu Repair(R=10, K=48, c=0.00, widen, ban)` (10 tries, pure rule-valid keep + persistent Tabu repeat-loop digit-ban + rotating low-trust drop):
+  * **`online_c2_cls` (ZeroBP)**: `Bench600`: **`71.5% → 82.2% (493/600, +10.7%!, Hard 61.5% [56/91], 9×9 60.0%, 37.6 ms/b — beats Iter(1cell) 81.3% & B=2 78.8% at 5.7× lower latency than RevIter!)`**; **`10×10 OOD`**: **`25.0% → 45.0% (+20 boards!, Medium 56.7%, Hard 27.5%)`**.
+  * **`v2_bptt_8k` (BPTT)**: `Bench600`: **`78.0% → 85.0% (510/600, Hard 67.0% [61/91], 9×9 61.3%, 28.4 ms/b)`**; **`10×10 OOD`**: **`37.0% → 50.0% (Medium 60.0%, Hard 35.0%)`**.

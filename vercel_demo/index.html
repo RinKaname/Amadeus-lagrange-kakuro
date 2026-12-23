@@ -842,7 +842,7 @@
       <h2>About This Demo <span class="pill ok">1.09 MB · 0 Backprop</span></h2>
       <div class="status-box" style="line-height:1.55;">
         <b>Amadeus-Lagrange-Kakuro</b> is a <b>279k-param (1.09 MB)</b> neural Kakuro solver trained with <b>100% Zero-Backprop</b> (<code>e-prop</code> + Kolen-Pollack + Lagrange duals), compiled to pure zero-crate <b>Rust WebAssembly SIMD128</b> running locally inside your browser.<br><br>
-        • <b>Erase &amp; Retry (10 Tries)</b>: fills board → checks rules → erases only broken rows/cols → retries (<code>80.3%</code> on 600 boards, zero answer key).<br>
+        • <b>Erase &amp; Retry (10 Tries)</b>: fills board → checks rules → erases only broken rows/cols with Tabu loop memory → retries (<code>82.2%</code> on 600 boards, <code>45%</code> on 10×10 OOD, zero answer key).<br>
         • <b>TT-eprop (Learn@Infer)</b>: adapts temporary fast weights <i>during inference</i> purely from Kakuro constraint energy (<code>0%</code> forgetting, <code>4×</code> frozen control on 10×10 OOD).
       </div>
     </div>
@@ -941,7 +941,7 @@ function applyTheme() {
 const $ = id => document.getElementById(id);
 
 // Pure-Rust WASM Web Worker RPC bridge (replaces local HTTP server for static Vercel hosting!)
-const wasmWorker = new Worker('worker.js');
+const wasmWorker = new Worker('worker.js?v=2');
 let rpcSeq = 1;
 const rpcPending = new Map();
 wasmWorker.onmessage = (ev) => {

@@ -177,9 +177,9 @@ Why Kakuro cannot just be a flat cell-to-cell GNN like Sudoku:
     * Specified in `model.md` Sec. 10 & `hypothesis.md`, implemented in `rust_kakuro/main.rs::solve_board_repair` (`--repair --repair-rounds R --repair-conf C --repair-widen`, 100% pure rule checker — NEVER reads `b.sol` and NEVER writes digits algorithmically!).
     * **Full 700-Board Audit (`12T` Native Rust AVX2+FMA)**:
       * `R=4 (widen)`: `online_c2_cls` `75.8% (455/600)` / `10x10 34%`; `v2_bptt_8k` `81.8% (491/600)` / `10x10 45%`.
-      * **`R=10 (widen + repeat-loop digit-ban)` (user-proposed 10 tries — HUGE WIN!)**:
-        * `online_c2_cls` (ZeroBP): **`80.3% (482/600, +8.8% over 1-Shot, Hard 57.1%, 37.1 ms/b — beats B=2's 78.8% at 3x speed!)`** and **`39%–40%` on `10x10 OOD` (`+14–15` boards, Hard 22.5%)**!
-        * `v2_bptt_8k` (BPTT): **`83.8% (503/600, 9x9 59.3%, 30.6 ms/b)`** and **`49%–50%` on `10x10 OOD` (`Hard 37.5%` — highest `10x10` Hard score of any solver!)**!
+      * **`Tabu Repair R=10` (fixed ping-pong bug via persistent `(fixed, forbidden)` Tabu memory + rotating low-trust drop — NEW RECORDS!)**:
+        * `online_c2_cls` (ZeroBP): **`82.2% (493/600, +10.7% over 1-Shot, Hard 61.5% [56/91], 9x9 60.0%, 37.6 ms/b — beats Iter(1cell) 81.3% & B=2 78.8%!)`** and **`45.0% (45/100, +20 boards!, Hard 27.5%)`** on `10x10 OOD`!
+        * `v2_bptt_8k` (BPTT): **`85.0% (510/600, Hard 67.0% [61/91], 9x9 61.3%, 28.4 ms/b)`** and **`50.0% (50/100, M 60.0%, H 35.0%)`** on `10x10 OOD`!
       * Wired `Erase & Retry (10 Tries)` into `rust_kakuro/game_server.rs` + `game/index.html` (`rust_kakuro/amadeus_kakuro_repair_v2.exe`), plus 1-click `Remove Wrong Cells` (with batch `Ctrl+Z` undo) inside Algorithmic Solvers & Debugger.
   * **Pure-Rust WebAssembly SIMD128 Static Demo (`vercel_demo/`)**:
     * Added `#[cfg(target_arch = "wasm32")]` WASM SIMD128 (`f32x4`) support + `rust_kakuro/wasm_api.rs` and compiled `vercel_demo/amadeus_kakuro.wasm` (`771 KB`, zero external crates). Verified in Node.js v24 (`online_c2_cls` loads in `4.7 ms`, solves `7x7` in `15.5 ms`, all modes incl. `Erase & Retry` & `TT-eprop` working).

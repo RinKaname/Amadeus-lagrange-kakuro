@@ -40,7 +40,7 @@ const dec = new TextDecoder();
 
 async function ensureWasm() {
   if (wasm) return wasm;
-  const resp = await fetch('amadeus_kakuro.wasm');
+  const resp = await fetch('amadeus_kakuro.wasm?v=2');
   const buf = await resp.arrayBuffer();
   const { instance } = await WebAssembly.instantiate(buf, {});
   wasm = instance.exports;
