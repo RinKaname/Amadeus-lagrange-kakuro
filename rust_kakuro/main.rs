@@ -14,15 +14,25 @@
 
 use std::collections::HashMap;
 use std::convert::TryInto;
+#[cfg(not(target_arch = "wasm32"))]
 use std::env;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use std::arch::wasm32::*;
+
+mod eprop_train;
 mod game_server;
+#[cfg(target_arch = "wasm32")]
+mod wasm_api;
 
 // =====================================================================
 // Model Geometry (AmadeusLagrangeKakuro default: 279,334 clean params)
@@ -52,8 +62,13 @@ struct SafeTensors {
 }
 
 impl SafeTensors {
+    #[cfg(not(target_arch = "wasm32"))]
     fn load(path: &str) -> Self {
         let bytes = fs::read(path).unwrap_or_else(|e| panic!("Failed to read {}: {}", path, e));
+        Self::from_bytes(&bytes)
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Self {
         assert!(bytes.len() >= 8, "Invalid safetensors file");
         let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
         let header_str = std::str::from_utf8(&bytes[8..8 + header_len]).expect("Invalid UTF-8 header");
@@ -118,6 +133,10 @@ impl SafeTensors {
             }
         }
         Self { tensors }
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.tensors.contains_key(key)
     }
 
     fn take(&mut self, key: &str) -> Vec<f32> {
@@ -248,6 +267,111 @@ unsafe fn avx2_linear_vec(x: &[f32], w: &[f32], bias: Option<&[f32]>, out: &mut 
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+unsafe fn hsum128_f32x4(v: v128) -> f32 {
+    f32x4_extract_lane::<0>(v)
+        + f32x4_extract_lane::<1>(v)
+        + f32x4_extract_lane::<2>(v)
+        + f32x4_extract_lane::<3>(v)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn wasm_dot(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut acc0 = f32x4_splat(0.0);
+    let mut acc1 = f32x4_splat(0.0);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        acc0 = f32x4_add(acc0, f32x4_mul(v128_load(pa.add(i) as *const v128), v128_load(pb.add(i) as *const v128)));
+        acc1 = f32x4_add(acc1, f32x4_mul(v128_load(pa.add(i + 4) as *const v128), v128_load(pb.add(i + 4) as *const v128)));
+        i += 8;
+    }
+    while i + 4 <= n {
+        acc0 = f32x4_add(acc0, f32x4_mul(v128_load(pa.add(i) as *const v128), v128_load(pb.add(i) as *const v128)));
+        i += 4;
+    }
+    let mut res = hsum128_f32x4(f32x4_add(acc0, acc1));
+    while i < n {
+        res += *pa.add(i) * *pb.add(i);
+        i += 1;
+    }
+    res
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn wasm_linear_vec(x: &[f32], w: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
+    let in_dim = x.len();
+    let out_dim = out.len();
+    let px = x.as_ptr();
+    let pw = w.as_ptr();
+    let mut o = 0usize;
+    while o + 4 <= out_dim {
+        let r0 = pw.add(o * in_dim);
+        let r1 = pw.add((o + 1) * in_dim);
+        let r2 = pw.add((o + 2) * in_dim);
+        let r3 = pw.add((o + 3) * in_dim);
+        let mut a0 = f32x4_splat(0.0);
+        let mut a1 = f32x4_splat(0.0);
+        let mut a2 = f32x4_splat(0.0);
+        let mut a3 = f32x4_splat(0.0);
+        let mut i = 0usize;
+        while i + 4 <= in_dim {
+            let vx = v128_load(px.add(i) as *const v128);
+            a0 = f32x4_add(a0, f32x4_mul(vx, v128_load(r0.add(i) as *const v128)));
+            a1 = f32x4_add(a1, f32x4_mul(vx, v128_load(r1.add(i) as *const v128)));
+            a2 = f32x4_add(a2, f32x4_mul(vx, v128_load(r2.add(i) as *const v128)));
+            a3 = f32x4_add(a3, f32x4_mul(vx, v128_load(r3.add(i) as *const v128)));
+            i += 4;
+        }
+        let mut s0 = hsum128_f32x4(a0);
+        let mut s1 = hsum128_f32x4(a1);
+        let mut s2 = hsum128_f32x4(a2);
+        let mut s3 = hsum128_f32x4(a3);
+        while i < in_dim {
+            let xv = *px.add(i);
+            s0 += xv * *r0.add(i);
+            s1 += xv * *r1.add(i);
+            s2 += xv * *r2.add(i);
+            s3 += xv * *r3.add(i);
+            i += 1;
+        }
+        if let Some(b) = bias {
+            s0 += *b.get_unchecked(o);
+            s1 += *b.get_unchecked(o + 1);
+            s2 += *b.get_unchecked(o + 2);
+            s3 += *b.get_unchecked(o + 3);
+        }
+        *out.get_unchecked_mut(o) = s0;
+        *out.get_unchecked_mut(o + 1) = s1;
+        *out.get_unchecked_mut(o + 2) = s2;
+        *out.get_unchecked_mut(o + 3) = s3;
+        o += 4;
+    }
+    while o < out_dim {
+        let r0 = pw.add(o * in_dim);
+        let mut a0 = f32x4_splat(0.0);
+        let mut i = 0usize;
+        while i + 4 <= in_dim {
+            let vx = v128_load(px.add(i) as *const v128);
+            a0 = f32x4_add(a0, f32x4_mul(vx, v128_load(r0.add(i) as *const v128)));
+            i += 4;
+        }
+        let mut s0 = hsum128_f32x4(a0);
+        while i < in_dim {
+            s0 += *px.add(i) * *r0.add(i);
+            i += 1;
+        }
+        if let Some(b) = bias {
+            s0 += *b.get_unchecked(o);
+        }
+        *out.get_unchecked_mut(o) = s0;
+        o += 1;
+    }
+}
+
 #[inline(always)]
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
@@ -256,11 +380,18 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
             return unsafe { avx2_dot(a, b) };
         }
     }
-    let mut s = 0.0f32;
-    for i in 0..a.len() {
-        s += a[i] * b[i];
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        return unsafe { wasm_dot(a, b) };
     }
-    s
+    #[allow(unreachable_code)]
+    {
+        let mut s = 0.0f32;
+        for i in 0..a.len() {
+            s += a[i] * b[i];
+        }
+        s
+    }
 }
 
 #[inline(always)]
@@ -272,18 +403,26 @@ fn linear_vec(x: &[f32], w: &[f32], bias: Option<&[f32]>, out: &mut [f32]) {
             return;
         }
     }
-    let in_dim = x.len();
-    let out_dim = out.len();
-    for o in 0..out_dim {
-        let row = &w[o * in_dim..(o + 1) * in_dim];
-        let mut v = 0.0f32;
-        for i in 0..in_dim {
-            v += x[i] * row[i];
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        unsafe { wasm_linear_vec(x, w, bias, out) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        let in_dim = x.len();
+        let out_dim = out.len();
+        for o in 0..out_dim {
+            let row = &w[o * in_dim..(o + 1) * in_dim];
+            let mut v = 0.0f32;
+            for i in 0..in_dim {
+                v += x[i] * row[i];
+            }
+            if let Some(b) = bias {
+                v += b[o];
+            }
+            out[o] = v;
         }
-        if let Some(b) = bias {
-            v += b[o];
-        }
-        out[o] = v;
     }
 }
 
@@ -384,10 +523,11 @@ impl PartitionTables {
 // =====================================================================
 struct DeltaNetWeights {
     h: usize,
+    is_gdn2: bool,
     norm: Vec<f32>,
     norm_ly2: Vec<f32>,
-    w_fused: Vec<f32>,  // (58, H): stacked [W_B(16), W_C(16), W_X(16), W_lam(8), W_beta(2)]
-    b_fused: Vec<f32>,  // (58)
+    w_fused: Vec<f32>,  // deltanet: (58, H); gdn2: (88, H) = [W_B(16), W_C(16), W_X(16), W_lam(8), W_b(16), W_w(16)]
+    b_fused: Vec<f32>,  // deltanet: (58);    gdn2: (88)
     w_out: Vec<f32>,    // (H, 16)
     mlp0_w: Vec<f32>,   // (2H, H)
     mlp0_b: Vec<f32>,   // (2H)
@@ -398,24 +538,46 @@ struct DeltaNetWeights {
 
 impl DeltaNetWeights {
     fn load(st: &mut SafeTensors, prefix: &str, h: usize, beta_max: f32) -> Self {
+        let is_gdn2 = st.contains(&format!("{}.W_b.weight", prefix));
         let w_b = st.take(&format!("{}.W_B.weight", prefix));
         let w_c = st.take(&format!("{}.W_C.weight", prefix));
         let w_x = st.take(&format!("{}.W_X.weight", prefix));
         let w_lam = st.take(&format!("{}.W_lambda.weight", prefix));
         let b_lam = st.take(&format!("{}.W_lambda.bias", prefix));
-        let w_beta = st.take(&format!("{}.W_beta.weight", prefix));
-        let b_beta = st.take(&format!("{}.W_beta.bias", prefix));
-        let mut w_fused = Vec::with_capacity(58 * h);
-        w_fused.extend_from_slice(&w_b);
-        w_fused.extend_from_slice(&w_c);
-        w_fused.extend_from_slice(&w_x);
-        w_fused.extend_from_slice(&w_lam);
-        w_fused.extend_from_slice(&w_beta);
-        let mut b_fused = vec![0.0f32; 58];
-        b_fused[48..56].copy_from_slice(&b_lam);
-        b_fused[56..58].copy_from_slice(&b_beta);
+        let (w_fused, b_fused) = if is_gdn2 {
+            let w_eg = st.take(&format!("{}.W_b.weight", prefix));
+            let b_eg = st.take(&format!("{}.W_b.bias", prefix));
+            let w_wg = st.take(&format!("{}.W_w.weight", prefix));
+            let b_wg = st.take(&format!("{}.W_w.bias", prefix));
+            let mut wf = Vec::with_capacity(88 * h);
+            wf.extend_from_slice(&w_b);
+            wf.extend_from_slice(&w_c);
+            wf.extend_from_slice(&w_x);
+            wf.extend_from_slice(&w_lam);
+            wf.extend_from_slice(&w_eg);
+            wf.extend_from_slice(&w_wg);
+            let mut bf = vec![0.0f32; 88];
+            bf[48..56].copy_from_slice(&b_lam);
+            bf[56..72].copy_from_slice(&b_eg);
+            bf[72..88].copy_from_slice(&b_wg);
+            (wf, bf)
+        } else {
+            let w_beta = st.take(&format!("{}.W_beta.weight", prefix));
+            let b_beta = st.take(&format!("{}.W_beta.bias", prefix));
+            let mut wf = Vec::with_capacity(58 * h);
+            wf.extend_from_slice(&w_b);
+            wf.extend_from_slice(&w_c);
+            wf.extend_from_slice(&w_x);
+            wf.extend_from_slice(&w_lam);
+            wf.extend_from_slice(&w_beta);
+            let mut bf = vec![0.0f32; 58];
+            bf[48..56].copy_from_slice(&b_lam);
+            bf[56..58].copy_from_slice(&b_beta);
+            (wf, bf)
+        };
         Self {
             h,
+            is_gdn2,
             norm: st.take(&format!("{}.norm.weight", prefix)),
             norm_ly2: st.take(&format!("{}.norm_ly2.weight", prefix)),
             w_fused,
@@ -434,13 +596,13 @@ impl DeltaNetWeights {
         let mut x_norm = [0.0f32; HC];
         rmsnorm(u_in, &self.norm, &mut x_norm[..h]);
 
-        let mut fused = [0.0f32; 58];
-        linear_vec(&x_norm[..h], &self.w_fused, Some(&self.b_fused), &mut fused);
+        let mut fused = [0.0f32; 88];
+        let f_len = if self.is_gdn2 { 88 } else { 58 };
+        linear_vec(&x_norm[..h], &self.w_fused, Some(&self.b_fused), &mut fused[..f_len]);
         let b_raw = &fused[0..NR];
         let c_t = &fused[NR..2 * NR];
         let x_t = &fused[2 * NR..2 * NR + PR];
         let lam_raw = &fused[48..56];
-        let beta_raw = &fused[56..58];
 
         // L2-normalize B along N per rank r in 0..2
         let mut b_unit = [0.0f32; NR];
@@ -456,11 +618,6 @@ impl DeltaNetWeights {
             }
         }
 
-        let mut beta_tilde = [0.0f32; RANK];
-        for r in 0..RANK {
-            beta_tilde[r] = (self.beta_max / (RANK as f32)) * sigmoid(beta_raw[r]);
-        }
-
         // H_tilde = lam_n * H_prev
         let mut h_tilde = [0.0f32; NP];
         for n in 0..N_STATE {
@@ -471,25 +628,65 @@ impl DeltaNetWeights {
             }
         }
 
-        // X_hat = H_tilde^T @ B_unit  (P x R)
-        let mut dx = [0.0f32; PR];
-        for p in 0..P_HEAD {
-            for r in 0..RANK {
-                let mut s = 0.0f32;
-                for n in 0..N_STATE {
-                    s += h_tilde[n * P_HEAD + p] * b_unit[n * RANK + r];
-                }
-                dx[p * RANK + r] = x_t[p * RANK + r] - s;
+        if self.is_gdn2 {
+            // Gated DeltaNet-2 (arXiv:2605.22791v2): decoupled channel-wise erase b_t & write w_t
+            let b_eg_raw = &fused[56..72];
+            let w_wg_raw = &fused[72..88];
+            let mut e_t = [0.0f32; NR];
+            for i in 0..NR {
+                e_t[i] = (self.beta_max / (RANK as f32)) * sigmoid(b_eg_raw[i]) * b_unit[i];
             }
-        }
-
-        // H_new = H_tilde + (B_unit * beta_tilde) @ dX^T
-        for n in 0..N_STATE {
-            let b0 = b_unit[n * RANK] * beta_tilde[0];
-            let b1 = b_unit[n * RANK + 1] * beta_tilde[1];
-            let base = n * P_HEAD;
+            let mut z_t = [0.0f32; PR];
+            for i in 0..PR {
+                z_t[i] = (1.0 / (RANK as f32)) * sigmoid(w_wg_raw[i]) * x_t[i];
+            }
+            // R_t = H_tilde^T @ E_t (P x R), dZ = Z_t - R_t
+            let mut dz = [0.0f32; PR];
             for p in 0..P_HEAD {
-                h_state[base + p] = h_tilde[base + p] + b0 * dx[p * RANK] + b1 * dx[p * RANK + 1];
+                for r in 0..RANK {
+                    let mut s = 0.0f32;
+                    for n in 0..N_STATE {
+                        s += h_tilde[n * P_HEAD + p] * e_t[n * RANK + r];
+                    }
+                    dz[p * RANK + r] = z_t[p * RANK + r] - s;
+                }
+            }
+            // H_new = H_tilde + B_unit @ dZ^T
+            for n in 0..N_STATE {
+                let b0 = b_unit[n * RANK];
+                let b1 = b_unit[n * RANK + 1];
+                let base = n * P_HEAD;
+                for p in 0..P_HEAD {
+                    h_state[base + p] = h_tilde[base + p] + b0 * dz[p * RANK] + b1 * dz[p * RANK + 1];
+                }
+            }
+        } else {
+            let beta_raw = &fused[56..58];
+            let mut beta_tilde = [0.0f32; RANK];
+            for r in 0..RANK {
+                beta_tilde[r] = (self.beta_max / (RANK as f32)) * sigmoid(beta_raw[r]);
+            }
+
+            // X_hat = H_tilde^T @ B_unit  (P x R)
+            let mut dx = [0.0f32; PR];
+            for p in 0..P_HEAD {
+                for r in 0..RANK {
+                    let mut s = 0.0f32;
+                    for n in 0..N_STATE {
+                        s += h_tilde[n * P_HEAD + p] * b_unit[n * RANK + r];
+                    }
+                    dx[p * RANK + r] = x_t[p * RANK + r] - s;
+                }
+            }
+
+            // H_new = H_tilde + (B_unit * beta_tilde) @ dX^T
+            for n in 0..N_STATE {
+                let b0 = b_unit[n * RANK] * beta_tilde[0];
+                let b1 = b_unit[n * RANK + 1] * beta_tilde[1];
+                let base = n * P_HEAD;
+                for p in 0..P_HEAD {
+                    h_state[base + p] = h_tilde[base + p] + b0 * dx[p * RANK] + b1 * dx[p * RANK + 1];
+                }
             }
         }
 
@@ -569,10 +766,20 @@ struct ModelWeights {
 }
 
 impl ModelWeights {
+    #[cfg(not(target_arch = "wasm32"))]
     fn load(path: &str, beta_max: f32) -> Self {
         let mut st = SafeTensors::load(path);
-        let run_mimo = DeltaNetWeights::load(&mut st, "run_mimo", HR, beta_max);
-        let cell_mimo = DeltaNetWeights::load(&mut st, "cell_mimo", HC, beta_max);
+        Self::from_safetensors(&mut st, beta_max)
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8], beta_max: f32) -> Self {
+        let mut st = SafeTensors::from_bytes(bytes);
+        Self::from_safetensors(&mut st, beta_max)
+    }
+
+    fn from_safetensors(st: &mut SafeTensors, beta_max: f32) -> Self {
+        let run_mimo = DeltaNetWeights::load(st, "run_mimo", HR, beta_max);
+        let cell_mimo = DeltaNetWeights::load(st, "cell_mimo", HC, beta_max);
 
         // Split run_msg_mlp.0 (128 x 192) into static (128 x 73) & padded dynamic (128 x 120)
         let run_msg0_w_full = st.take("run_msg_mlp.0.weight");
@@ -638,6 +845,7 @@ impl ModelWeights {
 // =====================================================================
 // Board Parsing & Exact O(M) Bitmask Verifier
 // =====================================================================
+#[derive(Clone)]
 struct Board {
     grid_h: usize,
     grid_w: usize,
@@ -651,6 +859,7 @@ struct Board {
     sol: Vec<u8>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load_boards(path: &str) -> Vec<Board> {
     let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("Failed to read {}: {}", path, e));
     let mut out = Vec::new();
@@ -1580,6 +1789,178 @@ fn solve_board_bifurcate(
     (cur.preds, total_steps, diag)
 }
 
+// =====================================================================
+// H-KAKURO-10: Neuro-Symbolic Verify-and-Repair (1-Shot -> Erase -> Retry)
+// 100% Label-Free (NEVER reads b.sol) & Zero Symbolic Digit Solving!
+// Symbolic verifier ONLY checks rules and erases invalid runs.
+// =====================================================================
+pub(crate) fn solve_board_repair(
+    w: &ModelWeights,
+    b: &Board,
+    init_fixed: &[u8],
+    tables: &PartitionTables,
+    steps_per_round: usize,
+    max_rounds: usize,
+    conf_keep: f32,
+    widen_on_stall: bool,
+    ban_on_loop: bool,
+) -> (Vec<u8>, usize, usize, Vec<f32>, Vec<usize>) {
+    let m = b.m;
+    let r = b.r;
+    let mut fixed = init_fixed.to_vec();
+    let mut forbidden = vec![0u16; m];
+    let mut seen_states: Vec<Vec<u8>> = Vec::new();
+    let mut total_steps = 0usize;
+    let mut last_preds = vec![1u8; m];
+    let mut last_nu = vec![0.0f32; r];
+    let mut kept_hist: Vec<usize> = Vec::new();
+    let forbidden_none = vec![0u16; m];
+
+    for round in 1..=max_rounds.max(1) {
+        let (cleg, _) = compute_dynamic_legal_forbid(b, &fixed, &forbidden, tables);
+        let out = forward_board_ext(w, b, &fixed, &cleg, tables, steps_per_round, true);
+        total_steps += out.used;
+        last_preds = out.preds;
+        last_nu = out.nu_r;
+
+        if verify_board(&last_preds, b) {
+            kept_hist.push(m);
+            return (last_preds, total_steps, round, last_nu, kept_hist);
+        }
+        if round == max_rounds {
+            break;
+        }
+        seen_states.push(fixed.clone());
+
+        // Pure Rule Checker: mark each run valid iff sum == rt AND all digits distinct!
+        let mut r_sum = vec![0usize; r];
+        let mut r_mask = vec![0u16; r];
+        let mut r_dup = vec![false; r];
+        for i in 0..m {
+            let d = last_preds[i] as usize;
+            let h = b.h_run[i];
+            let v = b.v_run[i];
+            if d < 1 || d > 9 {
+                r_dup[h] = true;
+                r_dup[v] = true;
+                continue;
+            }
+            let bit = 1u16 << (d - 1);
+            if (r_mask[h] & bit) != 0 { r_dup[h] = true; }
+            if (r_mask[v] & bit) != 0 { r_dup[v] = true; }
+            r_mask[h] |= bit;
+            r_mask[v] |= bit;
+            r_sum[h] += d;
+            r_sum[v] += d;
+        }
+        let mut run_ok = vec![false; r];
+        for rid in 0..r {
+            run_ok[rid] = !r_dup[rid] && r_sum[rid] == b.rt[rid];
+        }
+
+        // Cell confidence (optional gate for keeping)
+        let mut cell_conf = vec![1.0f32; m];
+        for i in 0..m {
+            let mut pr = [0.0f32; 9];
+            softmax9(&out.logits[i], &mut pr);
+            let d = (last_preds[i].clamp(1, 9) - 1) as usize;
+            cell_conf[i] = pr[d];
+        }
+
+        // Keep ONLY cells where BOTH h_run and v_run are 100% rule-valid (and >= conf_keep)!
+        let mut next_fixed = vec![0u8; m];
+        for i in 0..m {
+            if init_fixed[i] > 0 {
+                next_fixed[i] = init_fixed[i];
+            } else if run_ok[b.h_run[i]] && run_ok[b.v_run[i]] && cell_conf[i] >= conf_keep {
+                next_fixed[i] = last_preds[i];
+            }
+        }
+
+        // Pure rule-only loop-breaker & contradiction guard:
+        // 1. If next_fixed repeats an already-seen state (without contradiction) and ban_on_loop is on,
+        //    keep the good cells and ban the failed digit on the lowest-confidence broken cell!
+        // 2. If a contradiction occurs (false kept loop) or banning exhausted options, clear bans & widen 1 hop.
+        let (_, contra_base) = compute_dynamic_legal_forbid(b, &next_fixed, &forbidden_none, tables);
+        let is_repeat = next_fixed == fixed || seen_states.iter().any(|s| s == &next_fixed);
+        let mut did_ban = false;
+
+        if ban_on_loop && !contra_base && is_repeat {
+            let mut best_ci = usize::MAX;
+            let mut best_conf = f32::INFINITY;
+            for i in 0..m {
+                if next_fixed[i] == 0 && init_fixed[i] == 0 {
+                    let d = last_preds[i] as usize;
+                    if d >= 1 && d <= 9 {
+                        let bit = 1u16 << (d - 1);
+                        if (forbidden[i] & bit) == 0 && cell_conf[i] < best_conf {
+                            let mut try_forb = forbidden.clone();
+                            try_forb[i] |= bit;
+                            let (_, c_try) = compute_dynamic_legal_forbid(b, &next_fixed, &try_forb, tables);
+                            if !c_try {
+                                best_conf = cell_conf[i];
+                                best_ci = i;
+                            }
+                        }
+                    }
+                }
+            }
+            if best_ci != usize::MAX {
+                let d = last_preds[best_ci] as usize;
+                forbidden[best_ci] |= 1u16 << (d - 1);
+                did_ban = true;
+            }
+        }
+
+        if !did_ban && widen_on_stall && (contra_base || is_repeat) {
+            forbidden.fill(0);
+            let mut adj_bad = vec![false; r];
+            for i in 0..m {
+                let h = b.h_run[i];
+                let v = b.v_run[i];
+                if !run_ok[h] || !run_ok[v] {
+                    adj_bad[h] = true;
+                    adj_bad[v] = true;
+                }
+            }
+            let mut widened = vec![0u8; m];
+            for i in 0..m {
+                if init_fixed[i] > 0 {
+                    widened[i] = init_fixed[i];
+                } else if next_fixed[i] > 0 && !adj_bad[b.h_run[i]] && !adj_bad[b.v_run[i]] {
+                    widened[i] = next_fixed[i];
+                }
+            }
+            let (_, contra2) = compute_dynamic_legal_forbid(b, &widened, &forbidden_none, tables);
+            if contra2 || widened == fixed {
+                let mut kept_idx: Vec<usize> = (0..m)
+                    .filter(|&i| init_fixed[i] == 0 && widened[i] > 0)
+                    .collect();
+                kept_idx.sort_by(|&a, &c| cell_conf[a].partial_cmp(&cell_conf[c]).unwrap_or(std::cmp::Ordering::Equal));
+                let drop_n = ((kept_idx.len() + 2) / 3).max(1).min(kept_idx.len());
+                for &ci in kept_idx.iter().take(drop_n) {
+                    widened[ci] = 0;
+                }
+            }
+            next_fixed = widened;
+        } else if !is_repeat && !contra_base {
+            // New progress made — clear stale bans on newly kept cells
+            for i in 0..m {
+                if next_fixed[i] > 0 {
+                    forbidden[i] = 0;
+                }
+            }
+        }
+
+        let kept_n = next_fixed.iter().filter(|&&v| v > 0).count();
+        kept_hist.push(kept_n);
+        fixed = next_fixed;
+    }
+
+    (last_preds, total_steps, max_rounds, last_nu, kept_hist)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn verify_errors(preds: &[u8], b: &Board) -> (usize, usize) {
     let mut r_sum = vec![0usize; b.r];
     let mut r_mask = vec![0u16; b.r];
@@ -1612,6 +1993,7 @@ fn verify_errors(preds: &[u8], b: &Board) -> (usize, usize) {
     (sum_errs, dup_errs)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_autopsy(w: &ModelWeights, boards: &[Board], tables: &PartitionTables, steps: usize) {
     let hard_boards: Vec<&Board> = boards.iter().filter(|b| b.diff == "hard").collect();
     println!("AUTOPSY on {} Hard (Non-AC-3) boards (1-Shot K={}-EE + Iter1 K=16):", hard_boards.len(), steps);
@@ -1737,6 +2119,7 @@ fn run_autopsy(w: &ModelWeights, boards: &[Board], tables: &PartitionTables, ste
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut ckpt = String::new();
@@ -1761,6 +2144,13 @@ fn main() {
     let mut serve_port: u16 = 0;
     let mut ckpt_dir = String::from("checkpoints");
     let mut html_path = String::from("game/index.html");
+    let mut verify_train_out = String::new();
+    let mut bench_tt_eprop = false;
+    let mut repair = false;
+    let mut repair_rounds = 10usize;
+    let mut repair_conf = 0.0f32;
+    let mut repair_widen = false;
+    let mut repair_ban = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -1787,9 +2177,27 @@ fn main() {
             "--serve" => { i += 1; serve_port = args[i].parse().unwrap(); }
             "--ckpt-dir" => { i += 1; ckpt_dir = args[i].clone(); }
             "--html" => { i += 1; html_path = args[i].clone(); }
+            "--verify-train" => { i += 1; verify_train_out = args[i].clone(); }
+            "--bench-tt-eprop" => { bench_tt_eprop = true; }
+            "--repair" => { repair = true; }
+            "--repair-rounds" => { i += 1; repair_rounds = args[i].parse().unwrap(); }
+            "--repair-conf" => { i += 1; repair_conf = args[i].parse().unwrap(); }
+            "--repair-widen" => { repair_widen = true; }
+            "--repair-ban" => { repair_ban = true; }
             _ => {}
         }
         i += 1;
+    }
+
+    if !verify_train_out.is_empty() {
+        let rec = if steps > 1 { 4 } else { 0 };
+        eprop_train::run_verify_train(&ckpt, &bench, &verify_train_out, steps, rec);
+        return;
+    }
+
+    if bench_tt_eprop {
+        eprop_train::run_bench_tt_eprop(&ckpt, &bench, threads);
+        return;
     }
 
     if serve_port > 0 {
@@ -1858,7 +2266,13 @@ fn main() {
                         break;
                     }
                     let b = &b_ref[bi];
-                    let (preds, used) = if bifurcate {
+                    let (preds, used) = if repair {
+                        let zf = vec![0u8; b.m];
+                        let (pr, u, _, _, _) = solve_board_repair(
+                            w_ref, b, &zf, t_ref, steps, repair_rounds, repair_conf, repair_widen, repair_ban,
+                        );
+                        (pr, u)
+                    } else if bifurcate {
                         let (pr, u, dg) = solve_board_bifurcate(
                             w_ref, b, t_ref, steps, branch_steps, bifurcate_rounds,
                         );
@@ -1928,7 +2342,14 @@ fn main() {
         d.1 += 1;
     }
 
-    let mode_tag = if bifurcate {
+    let mode_tag = if repair {
+        format!(
+            "Repair(R={}, K={}, c={:.2}{}{})",
+            repair_rounds, steps, repair_conf,
+            if repair_widen { ", widen" } else { "" },
+            if repair_ban { ", ban" } else { "" }
+        )
+    } else if bifurcate {
         format!("Bifurcate(r={}, K={}+{})", bifurcate_rounds, steps, branch_steps)
     } else if reversible {
         format!("RevIter(g={}:{:.2}, maxR={}, spk={:.1}) K={}", gate_mode, gate_alpha, max_uncommits, spike_thresh, steps)

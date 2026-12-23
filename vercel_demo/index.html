@@ -1,0 +1,1704 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Amadeus-Lagrange-Kakuro — Neural Game &amp; Brain Inspector</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #131926;
+    --panel-2: #1a2233;
+    --border: #283349;
+    --text: #e6edf7;
+    --muted: #8a9bb8;
+    --accent: #38bdf8;
+    --accent-2: #818cf8;
+    --gold: #f59e0b;
+    --ok: #22c55e;
+    --err: #ef4444;
+    --cell-bg: #1e283b;
+    --cell-hover: #26344d;
+    --cell-sel: #1d4ed8;
+    --blk-bg: #0f1420;
+    --clue-bg: #161e2e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    background: radial-gradient(circle at top left, #131c30 0%, var(--bg) 55%);
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 22px;
+    background: rgba(19, 25, 38, 0.9);
+    border-bottom: 1px solid var(--border);
+    backdrop-filter: blur(8px);
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand h1 {
+    font-size: 17px;
+    margin: 0;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+    background: linear-gradient(90deg, #38bdf8, #a78bfa);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+  .pill {
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: #1c283e;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .pill.ok { color: #86efac; border-color: #166534; background: #0f291c; }
+  .pill.hard { color: #fca5a5; border-color: #7f1d1d; background: #2b1318; }
+  .pill.med { color: #fde68a; border-color: #854d0e; background: #2b2210; }
+  .pill.easy { color: #86efac; border-color: #166534; background: #0f291c; }
+
+  .controls-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  select, button {
+    font-family: inherit;
+    font-size: 13px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    padding: 7px 11px;
+    cursor: pointer;
+    transition: all 0.14s ease;
+  }
+  select:hover, button:hover {
+    border-color: var(--accent);
+    background: #222d42;
+  }
+  button.primary {
+    background: linear-gradient(135deg, #0284c7, #4f46e5);
+    border-color: #38bdf8;
+    font-weight: 600;
+  }
+  button.primary:hover { filter: brightness(1.12); }
+  button.gold {
+    background: linear-gradient(135deg, #b45309, #d97706);
+    border-color: #fbbf24;
+    font-weight: 600;
+  }
+  button.gold:hover { filter: brightness(1.12); }
+  button.active-toggle {
+    background: #1d4ed8;
+    border-color: #60a5fa;
+  }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: minmax(340px, 1fr) 390px;
+    gap: 18px;
+    max-width: 1280px;
+    width: 100%;
+    margin: 0 auto;
+    padding: 18px 20px 28px;
+  }
+  @media (max-width: 960px) {
+    main { grid-template-columns: 1fr; }
+  }
+
+  .board-stage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px;
+  }
+  .board-meta {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .board-grid {
+    display: grid;
+    gap: 2px;
+    background: #090d14;
+    padding: 4px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+    user-select: none;
+  }
+  .tile {
+    width: var(--cell-sz, 54px);
+    height: var(--cell-sz, 54px);
+    position: relative;
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .tile.solid {
+    background: var(--blk-bg);
+  }
+  .tile.clue {
+    background: var(--clue-bg);
+    overflow: hidden;
+    border: 1px solid #222d42;
+  }
+  .tile.clue svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+  .clue-val {
+    position: absolute;
+    font-size: calc(var(--cell-sz, 54px) * 0.24);
+    font-weight: 700;
+    z-index: 2;
+    line-height: 1;
+    padding: 2px 3px;
+    border-radius: 3px;
+    transition: background 0.2s, color 0.2s;
+  }
+  .clue-across { top: 4px; right: 5px; color: #e2e8f0; }
+  .clue-down { bottom: 4px; left: 5px; color: #e2e8f0; }
+
+  .tile.white {
+    background: var(--cell-bg);
+    border: 1px solid #2c3a54;
+    cursor: pointer;
+    font-size: calc(var(--cell-sz, 54px) * 0.46);
+    font-weight: 700;
+    color: #f8fafc;
+    transition: background 0.12s, border-color 0.12s, box-shadow 0.15s;
+  }
+  .tile.white:hover { background: var(--cell-hover); }
+  .tile.white.selected {
+    border-color: #38bdf8;
+    box-shadow: inset 0 0 0 2px #38bdf8;
+    background: #1e3a5f;
+  }
+  .tile.white.peer {
+    background: #202d44;
+  }
+  .tile.white.hint-cell {
+    border-color: var(--gold);
+    box-shadow: 0 0 14px rgba(245, 158, 11, 0.65), inset 0 0 0 2px var(--gold);
+  }
+  .tile.white.conflict {
+    background: #3d1820 !important;
+    border-color: #ef4444 !important;
+    color: #fecaca !important;
+  }
+  .tile.white.ai-filled {
+    color: #7dd3fc;
+  }
+  .tile.white.oracle-wrong {
+    background: #431407 !important;
+    border-color: #f97316 !important;
+    box-shadow: inset 0 0 0 2px #f97316;
+    color: #fed7aa !important;
+  }
+  .tile.white.ac3-stalled {
+    border-color: #a855f7 !important;
+    box-shadow: inset 0 0 0 2px #a855f7;
+    background: #231938 !important;
+  }
+  .tile.white.trace-cell {
+    color: #e0f2fe;
+  }
+  .cell-conf-bar {
+    position: absolute;
+    bottom: 2px;
+    left: 4px;
+    right: 4px;
+    height: 3px;
+    border-radius: 2px;
+    background: rgba(255,255,255,0.08);
+    overflow: hidden;
+  }
+  .cell-conf-fill {
+    height: 100%;
+    background: #38bdf8;
+    transition: width 0.12s;
+  }
+  .pencil-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    grid-template-rows: repeat(3, 1fr);
+    width: 90%;
+    height: 90%;
+    font-size: calc(var(--cell-sz, 54px) * 0.21);
+    font-weight: 600;
+    color: #94a3b8;
+    text-align: center;
+    align-items: center;
+  }
+
+  .numpad {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .numpad button {
+    width: 40px;
+    height: 38px;
+    font-size: 16px;
+    font-weight: 700;
+    padding: 0;
+  }
+  .numpad button.wide {
+    width: auto;
+    padding: 0 12px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .card h2 {
+    margin: 0;
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.7px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .btn-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .status-box {
+    background: var(--blk-bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: #cbd5e1;
+    min-height: 54px;
+  }
+  .prob-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    margin-top: 4px;
+  }
+  .prob-bar-bg {
+    flex: 1;
+    height: 8px;
+    border-radius: 99px;
+    background: #1e293b;
+    overflow: hidden;
+  }
+  .prob-bar-fg {
+    height: 100%;
+    border-radius: 99px;
+    background: linear-gradient(90deg, #38bdf8, #818cf8);
+  }
+  .trace-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .trace-controls input[type=range] {
+    flex: 1;
+    accent-color: #38bdf8;
+  }
+  .legend {
+    display: flex;
+    gap: 10px;
+    font-size: 11px;
+    color: var(--muted);
+    flex-wrap: wrap;
+  }
+  .dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-right: 4px;
+  }
+  .banner {
+    width: 100%;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: linear-gradient(90deg, #064e3b, #065f46);
+    border: 1px solid #34d399;
+    color: #d1fae5;
+    font-weight: 600;
+    font-size: 14px;
+    text-align: center;
+    display: none;
+  }
+  .banner.show { display: block; }
+  .cmp-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11.5px;
+    margin-top: 4px;
+  }
+  .cmp-table th, .cmp-table td {
+    padding: 5px 6px;
+    border-bottom: 1px solid #222d42;
+    text-align: left;
+  }
+  .cmp-table th { color: var(--muted); font-weight: 600; }
+  .kbd-help {
+    font-size: 11px;
+    color: var(--muted);
+    text-align: center;
+  }
+
+  /* =====================================================================
+     STEINS;GATE NIXIE TUBE THEME (Amadeus Divergence Meter Mode)
+     ===================================================================== */
+  body.nixie-mode {
+    --bg: #0a0706;
+    --panel: #130e0b;
+    --panel-2: #1c1410;
+    --border: #3a261a;
+    --text: #f5e6d3;
+    --muted: #a68b76;
+    --accent: #ff8c24;
+    --accent-2: #ffb347;
+    --gold: #ff9d2e;
+    --blk-bg: #0c0806;
+    --clue-bg: #18110d;
+    background: radial-gradient(circle at 30% 10%, #24140b 0%, #0d0806 48%, #070504 100%);
+  }
+  body.nixie-mode header {
+    background: rgba(18, 12, 9, 0.94);
+    border-bottom: 1px solid #442b1c;
+    box-shadow: 0 4px 24px rgba(0, 0, 0, 0.6);
+  }
+  body.nixie-mode .brand h1 {
+    background: linear-gradient(90deg, #ff6a00, #ffc266, #ff881a);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    filter: drop-shadow(0 0 8px rgba(255, 120, 20, 0.35));
+  }
+  body.nixie-mode .pill {
+    background: #1f1510;
+    border-color: #462d1e;
+    color: #c8a98e;
+  }
+  body.nixie-mode .pill.ok {
+    color: #ffd08a;
+    border-color: #8a4b14;
+    background: #29170a;
+  }
+  body.nixie-mode button.primary {
+    background: linear-gradient(135deg, #b84400, #e86b00);
+    border-color: #ff9f43;
+    color: #fff6e8;
+    box-shadow: 0 0 12px rgba(255, 110, 15, 0.25);
+  }
+  body.nixie-mode button.gold {
+    background: linear-gradient(135deg, #8c3b08, #cc6210);
+    border-color: #ffb84d;
+    color: #fff6e8;
+  }
+  body.nixie-mode button.nixie-toggle {
+    background: linear-gradient(135deg, #3b1c0a, #5c2b0e);
+    border-color: #ff8c24;
+    color: #ffd599;
+    box-shadow: 0 0 10px rgba(255, 125, 20, 0.35);
+    font-weight: 600;
+  }
+  body.nixie-mode .board-stage,
+  body.nixie-mode .card {
+    background: linear-gradient(180deg, #16100c 0%, #100b09 100%);
+    border-color: #3d281b;
+    box-shadow: inset 0 1px 0 rgba(255, 165, 90, 0.06), 0 10px 30px rgba(0, 0, 0, 0.55);
+  }
+  body.nixie-mode .board-grid {
+    gap: 4px;
+    padding: 8px;
+    background:
+      radial-gradient(circle, rgba(95, 65, 38, 0.28) 1px, transparent 1.5px) 0 0 / 7px 7px,
+      linear-gradient(180deg, #1c130c 0%, #120b07 100%);
+    border: 2px solid #593b24;
+    border-radius: 12px;
+    box-shadow:
+      0 18px 44px rgba(0, 0, 0, 0.78),
+      inset 0 0 24px rgba(0, 0, 0, 0.85),
+      0 0 32px rgba(255, 100, 10, 0.08);
+  }
+  body.nixie-mode .tile.solid {
+    background: radial-gradient(circle at 50% 35%, #17100c 0%, #0b0705 100%);
+    border: 1px solid #241710;
+    border-radius: 6px;
+  }
+  body.nixie-mode .tile.clue {
+    background: linear-gradient(145deg, #211610 0%, #140d09 100%);
+    border: 1px solid #4a301e;
+    border-radius: 6px;
+    box-shadow: inset 0 1px 0 rgba(255, 175, 100, 0.08);
+  }
+  body.nixie-mode .tile.clue svg line {
+    stroke: #5e3e28;
+  }
+  body.nixie-mode .clue-val {
+    color: #f4c892;
+    text-shadow: 0 0 6px rgba(255, 132, 24, 0.45);
+  }
+
+  /* Glass Nixie Tube Cell */
+  body.nixie-mode .tile.white {
+    border-radius: 9px;
+    background:
+      linear-gradient(90deg,
+        rgba(255, 200, 145, 0.13) 0%,
+        rgba(255, 175, 110, 0.03) 14%,
+        rgba(15, 8, 5, 0.35) 35%,
+        rgba(12, 6, 4, 0.6) 65%,
+        rgba(255, 190, 130, 0.11) 92%,
+        rgba(255, 215, 165, 0.18) 100%),
+      radial-gradient(ellipse at 50% 48%, #26140b 0%, #150a06 60%, #090402 100%);
+    border: 1px solid #4e311d;
+    box-shadow:
+      inset 0 5px 7px -3px rgba(255, 215, 175, 0.16),
+      inset 0 -7px 10px -2px rgba(0, 0, 0, 0.92),
+      0 2px 6px rgba(0, 0, 0, 0.65);
+    overflow: hidden;
+  }
+  /* Subtle top mica insulator ring inside each glass tube */
+  body.nixie-mode .tile.white::before {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 16%;
+    right: 16%;
+    height: 3px;
+    border-radius: 99px;
+    background: linear-gradient(90deg, transparent, rgba(215, 195, 175, 0.28), transparent);
+    pointer-events: none;
+    z-index: 1;
+  }
+  /* Subtle metallic cathode socket base at bottom */
+  body.nixie-mode .tile.white::after {
+    content: "";
+    position: absolute;
+    bottom: 0;
+    left: 8%;
+    right: 8%;
+    height: 4px;
+    border-radius: 50% 50% 0 0;
+    background: linear-gradient(90deg, transparent, rgba(110, 75, 48, 0.35), transparent);
+    pointer-events: none;
+    z-index: 1;
+  }
+  body.nixie-mode .tile.white.lit {
+    background:
+      linear-gradient(90deg,
+        rgba(255, 210, 160, 0.15) 0%,
+        rgba(255, 140, 40, 0.04) 16%,
+        rgba(32, 12, 4, 0.25) 50%,
+        rgba(255, 195, 140, 0.12) 90%,
+        rgba(255, 220, 175, 0.18) 100%),
+      radial-gradient(ellipse at 50% 52%, rgba(255, 95, 10, 0.30) 0%, rgba(120, 34, 4, 0.24) 46%, #140804 78%, #090402 100%);
+    border-color: #7d461d;
+    box-shadow:
+      inset 0 5px 7px -3px rgba(255, 220, 180, 0.18),
+      inset 0 -7px 10px -2px rgba(0, 0, 0, 0.92),
+      0 0 12px rgba(255, 95, 10, 0.22);
+  }
+  body.nixie-mode .tile.white:hover {
+    border-color: #b86624;
+    box-shadow:
+      inset 0 5px 7px -3px rgba(255, 220, 180, 0.22),
+      inset 0 -7px 10px -2px rgba(0, 0, 0, 0.9),
+      0 0 12px rgba(255, 130, 30, 0.35);
+  }
+  body.nixie-mode .tile.white.peer {
+    border-color: #6b4226;
+    background:
+      linear-gradient(90deg, rgba(255, 195, 140, 0.12) 0%, transparent 18%, transparent 82%, rgba(255, 195, 140, 0.12) 100%),
+      radial-gradient(ellipse at 50% 50%, #2e190d 0%, #190d07 65%, #0c0603 100%);
+  }
+  body.nixie-mode .tile.white.selected {
+    border-color: #ffad33;
+    box-shadow:
+      inset 0 0 0 1.5px #ffad33,
+      inset 0 0 12px rgba(255, 140, 30, 0.35),
+      0 0 16px rgba(255, 135, 25, 0.55);
+  }
+  body.nixie-mode .tile.white.hint-cell {
+    border-color: #ffd166 !important;
+    box-shadow:
+      0 0 18px rgba(255, 190, 50, 0.8),
+      inset 0 0 0 2px #ffd166 !important;
+  }
+  body.nixie-mode .tile.white.conflict {
+    background: radial-gradient(ellipse at 50% 50%, rgba(220, 20, 20, 0.42) 0%, #2b0707 68%, #120303 100%) !important;
+    border-color: #ff3b30 !important;
+    box-shadow: 0 0 14px rgba(255, 45, 45, 0.55), inset 0 0 0 1.5px #ff453a !important;
+  }
+  body.nixie-mode .tile.white.oracle-wrong {
+    background: radial-gradient(ellipse at 50% 50%, rgba(255, 65, 0, 0.42) 0%, #330c04 70%, #140502 100%) !important;
+    border-color: #ff5500 !important;
+    box-shadow: 0 0 16px rgba(255, 80, 0, 0.7), inset 0 0 0 2px #ff6a1a !important;
+  }
+  body.nixie-mode .tile.white.ac3-stalled {
+    background: radial-gradient(ellipse at 50% 50%, rgba(168, 85, 247, 0.30) 0%, #1d102b 68%, #0d0614 100%) !important;
+    border-color: #c084fc !important;
+    box-shadow: 0 0 14px rgba(168, 85, 247, 0.5), inset 0 0 0 1.5px #a855f7 !important;
+  }
+  /* Subtle Amadeus cyan filament badge dot on AI-filled tubes while keeping iconic orange glow */
+  body.nixie-mode .tile.white.ai-filled .ai-dot {
+    display: block;
+  }
+  .ai-dot {
+    display: none;
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #38bdf8;
+    box-shadow: 0 0 6px #38bdf8;
+    z-index: 4;
+    pointer-events: none;
+  }
+
+  /* Nixie SVG digit rendering */
+  .nixie-svg {
+    width: 82%;
+    height: 86%;
+    display: block;
+    position: relative;
+    z-index: 2;
+    overflow: visible;
+    pointer-events: none;
+  }
+  .nixie-ghost path, .nixie-ghost line {
+    fill: none;
+    stroke: #7a4927;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    opacity: 0.17;
+  }
+  .tile.white.lit .nixie-ghost path,
+  .tile.white.lit .nixie-ghost line {
+    stroke: #b5652a;
+    opacity: 0.24;
+  }
+  .nixie-filament {
+    fill: none;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .nixie-filament.glow-outer {
+    stroke: #ff3800;
+    stroke-width: 11;
+    opacity: 0.26;
+  }
+  .nixie-filament.glow-mid {
+    stroke: #ff7700;
+    stroke-width: 6;
+    opacity: 0.62;
+  }
+  .nixie-filament.glow-inner {
+    stroke: #ffba49;
+    stroke-width: 2.9;
+    opacity: 0.96;
+  }
+  .nixie-filament.glow-core {
+    stroke: #fff7e0;
+    stroke-width: 1.25;
+    opacity: 1;
+  }
+  .nixie-active {
+    filter: drop-shadow(0 0 5px rgba(255, 110, 10, 0.85)) drop-shadow(0 0 11px rgba(255, 65, 0, 0.45));
+    animation: nixieFlicker 4.5s infinite ease-in-out;
+  }
+  @keyframes nixieFlicker {
+    0%, 100% { opacity: 1; }
+    48% { opacity: 0.98; }
+    50% { opacity: 0.92; }
+    52% { opacity: 1; }
+    83% { opacity: 0.96; }
+    85% { opacity: 1; }
+  }
+  /* Overloaded red plasma when conflict / oracle-wrong */
+  body.nixie-mode .tile.white.conflict .nixie-filament.glow-outer,
+  body.nixie-mode .tile.white.oracle-wrong .nixie-filament.glow-outer { stroke: #d90429; opacity: 0.42; }
+  body.nixie-mode .tile.white.conflict .nixie-filament.glow-mid,
+  body.nixie-mode .tile.white.oracle-wrong .nixie-filament.glow-mid { stroke: #ff2a2a; }
+  body.nixie-mode .tile.white.conflict .nixie-filament.glow-inner,
+  body.nixie-mode .tile.white.oracle-wrong .nixie-filament.glow-inner { stroke: #ff7b7b; }
+  body.nixie-mode .tile.white.conflict .nixie-filament.glow-core,
+  body.nixie-mode .tile.white.oracle-wrong .nixie-filament.glow-core { stroke: #ffe8e8; }
+  body.nixie-mode .tile.white.conflict .nixie-active,
+  body.nixie-mode .tile.white.oracle-wrong .nixie-active {
+    filter: drop-shadow(0 0 6px rgba(255, 35, 35, 0.95));
+  }
+
+  /* Pencil marks inside dark glass tube */
+  body.nixie-mode .pencil-grid {
+    color: #ff9f43;
+    text-shadow: 0 0 5px rgba(255, 115, 15, 0.75);
+    z-index: 3;
+  }
+
+  /* Miniature Nixie Numpad buttons */
+  body.nixie-mode .numpad button {
+    background: radial-gradient(ellipse at 50% 45%, #24130a 0%, #100805 100%);
+    border-color: #54341f;
+    color: #f2c99b;
+  }
+  body.nixie-mode .numpad button:hover {
+    border-color: #ff9a33;
+    box-shadow: 0 0 10px rgba(255, 120, 20, 0.4);
+  }
+  body.nixie-mode .numpad button.num-key {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 3px;
+  }
+  body.nixie-mode .numpad button.num-key .nixie-svg {
+    width: 24px;
+    height: 28px;
+  }
+  body.nixie-mode .numpad button.active-toggle {
+    background: linear-gradient(135deg, #9a3c06, #d9640b);
+    border-color: #ffb84d;
+    color: #fff6e8;
+  }
+
+  /* Divergence-meter style timer readout */
+  body.nixie-mode #timerInfo {
+    font-family: "Consolas", "Courier New", monospace;
+    color: #ffaa44;
+    text-shadow: 0 0 8px rgba(255, 110, 15, 0.85), 0 0 2px #fff2d6;
+    background: #140a05;
+    border: 1px solid #59341a;
+    padding: 2px 7px;
+    border-radius: 6px;
+    letter-spacing: 1px;
+    font-weight: 700;
+  }
+  body.nixie-mode .banner {
+    background: linear-gradient(90deg, #4a1c04, #7c2d08, #4a1c04);
+    border-color: #ff9d2e;
+    color: #fff0d6;
+    box-shadow: 0 0 24px rgba(255, 120, 20, 0.35);
+  }
+  body.nixie-mode .prob-bar-fg {
+    background: linear-gradient(90deg, #ff6a00, #ffbe55);
+  }
+  body.nixie-mode .trace-controls input[type=range] {
+    accent-color: #ff8c24;
+  }
+</style>
+</head>
+<body class="nixie-mode">
+<header>
+  <div class="brand">
+    <h1>Amadeus-Lagrange-Kakuro</h1>
+    <span class="pill ok">Pure Rust AVX2+FMA</span>
+    <span class="pill">100% Zero-Backprop e-prop</span>
+  </div>
+  <div class="controls-bar">
+    <select id="sizeSel" title="Grid Size">
+      <option value="5">5×5</option>
+      <option value="6">6×6</option>
+      <option value="7" selected>7×7</option>
+      <option value="8">8×8</option>
+      <option value="9">9×9 (OOD)</option>
+      <option value="10">10×10 (OOD)</option>
+    </select>
+    <select id="diffSel" title="Difficulty (AC-3 Regime)">
+      <option value="any" selected>Any Regime</option>
+      <option value="easy">Easy (AC-3 ≤ 2)</option>
+      <option value="medium">Medium (AC-3)</option>
+      <option value="hard">Hard (Non-AC-3 / Box)</option>
+    </select>
+    <button id="themeBtn" class="nixie-toggle" title="Switch between Steins;Gate Nixie Tube & Modern Dark display">Nixie Tube: ON</button>
+    <button class="primary" id="newBtn">New Puzzle</button>
+  </div>
+</header>
+
+<main>
+  <section class="board-stage">
+    <div id="winBanner" class="banner">Puzzle Solved! Every run sum &amp; AllDifferent constraint satisfied.</div>
+    <div class="board-meta">
+      <div>
+        <span id="regimeBadge" class="pill">—</span>
+        <span id="metaInfo" style="margin-left:8px;">Loading...</span>
+      </div>
+      <div>
+        <span id="progressInfo">0 / 0 cells</span> · <span id="timerInfo">00:00</span>
+      </div>
+    </div>
+
+    <div id="boardGrid" class="board-grid"></div>
+
+    <div class="numpad" id="numpad"></div>
+    <div class="kbd-help">Keys: <b>1–9</b> enter · <b>Arrows</b> move · <b>Backspace</b> clear · <b>N</b> pencil · <b>H</b> AI hint · <b>Ctrl+Z</b> undo</div>
+  </section>
+
+  <aside class="sidebar">
+    <div class="card">
+      <h2>Neural Model <span id="modelLatency" class="pill">—</span></h2>
+      <select id="modelSel"></select>
+      <div class="btn-grid">
+        <button class="gold" id="hintBtn">AI Hint (g=nu)</button>
+        <button id="applyHintBtn" disabled>Apply Hint</button>
+      </div>
+      <div id="hintBox" class="status-box">Click <b>AI Hint</b> to run instant in-browser Rust WASM SIMD inference with Lagrange-gated cell selection.</div>
+    </div>
+
+    <div class="card">
+      <h2>Watch AI Think (Attractor + Lagrange nu_r)</h2>
+      <div class="btn-grid">
+        <button class="primary" id="traceBtn">Trace k = 1 → 48</button>
+        <button id="exitTraceBtn" disabled>Exit Overlay</button>
+      </div>
+      <div class="trace-controls">
+        <button id="playPauseBtn" disabled style="width:68px;">Play</button>
+        <input type="range" id="traceSlider" min="0" max="47" value="0" disabled />
+        <span id="traceStepLbl" style="font-size:12px; min-width:52px; text-align:right;">k = —</span>
+      </div>
+      <div id="traceMeta" class="status-box" style="min-height:42px;">
+        Animate all 48 recurrent DeltaNet + Lagrange dual steps directly on the board.
+      </div>
+      <div class="legend">
+        <span><i class="dot" style="background:#38bdf8;"></i>nu_r &lt; 0 (deficit)</span>
+        <span><i class="dot" style="background:#f87171;"></i>nu_r &gt; 0 (surplus)</span>
+        <span><i class="dot" style="background:#22c55e;"></i>satisfied</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Test AI Solvers Live</h2>
+      <label style="font-size:12px; color:var(--muted); display:flex; align-items:center; gap:6px; cursor:pointer;">
+        <input type="checkbox" id="fromBlankChk" checked /> Test AI from blank board (unchecked = help from my moves)
+      </label>
+      <div class="btn-grid">
+        <button id="solve1ShotBtn">1-Shot K=64</button>
+        <button id="solveBifBtn">B=2 Bifurcate</button>
+        <button id="solveIterBtn">g=nu Iter</button>
+        <button id="solveRevBtn">RevIter (maxR=8)</button>
+      </div>
+      <div class="btn-grid">
+        <button class="primary" id="solveRepairBtn" title="Your idea (H-KAKURO-10): Fill board -> check Kakuro rules -> erase broken rows/cols -> retry up to 10 tries with repeat-loop digit ban (zero answer key, zero algorithmic solving!)">Erase &amp; Retry (10 Tries)</button>
+        <button class="primary" id="solveTtBtn" title="H-KAKURO-9: Adapts temporary MIMO+Head fast weights DURING inference purely from unsupervised Kakuro constraint energy (ZERO labels, ZERO MRV, 0.0% forgetting!)">TT-eprop (Learn@Infer)</button>
+      </div>
+      <button id="compareAllBtn">Compare All (Algo + Neural)</button>
+      <div id="solveBox" class="status-box">Test how ZeroBP, Online CLS, Exact BPTT, and classical algorithms perform on this board!</div>
+    </div>
+
+    <div class="card">
+      <h2>About This Demo <span class="pill ok">1.09 MB · 0 Backprop</span></h2>
+      <div class="status-box" style="line-height:1.55;">
+        <b>Amadeus-Lagrange-Kakuro</b> is a <b>279k-param (1.09 MB)</b> neural Kakuro solver trained with <b>100% Zero-Backprop</b> (<code>e-prop</code> + Kolen-Pollack + Lagrange duals), compiled to pure zero-crate <b>Rust WebAssembly SIMD128</b> running locally inside your browser.<br><br>
+        • <b>Erase &amp; Retry (10 Tries)</b>: fills board → checks rules → erases only broken rows/cols → retries (<code>80.3%</code> on 600 boards, zero answer key).<br>
+        • <b>TT-eprop (Learn@Infer)</b>: adapts temporary fast weights <i>during inference</i> purely from Kakuro constraint energy (<code>0%</code> forgetting, <code>4×</code> frozen control on 10×10 OOD).
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Algorithmic Solvers &amp; Debugger <span class="pill">Non-Neural</span></h2>
+      <div class="btn-grid">
+        <button id="algoAc3Btn" title="Pure Combinatorial AC-3/GAC (zero backtracking) — highlights exact stalled Box core in purple">Algo: Pure AC-3</button>
+        <button id="algoMrvBtn" title="Exact MRV Backtracking Symbolic Oracle (100% solve)">Algo: Exact MRV</button>
+      </div>
+      <div class="btn-grid">
+        <button id="checkOracleBtn" class="gold" title="Check your placed digits against the exact unique solution without spoiling blanks">Check My Moves</button>
+        <button id="removeWrongBtn" title="Erase only the wrong placed cells and keep all correct digits (supports Ctrl+Z undo)">Remove Wrong Cells</button>
+      </div>
+      <div id="algoBox" class="status-box">Use <b>Pure AC-3</b> to expose the exact Non-AC-3 / Box core in purple, <b>Exact MRV</b> for symbolic ground truth, or <b>Check My Moves</b> to spot wrong cells immediately.</div>
+    </div>
+
+    <div class="card">
+      <h2>Cell Belief Inspector</h2>
+      <div id="inspectorBox" class="status-box">Select a cell &amp; click <b>AI Hint</b> to inspect its top-3 neural digit probabilities and intersecting Lagrange dual pressures.</div>
+    </div>
+  </aside>
+</main>
+
+<script>
+let board = null;
+let userVals = [];
+let aiMarked = [];
+let oracleWrong = [];
+let ac3Stalled = [];
+let pencils = [];
+let undoStack = [];
+let selectedCell = -1;
+let pencilMode = false;
+let lastHint = null;
+let traceData = null;
+let traceIdx = 0;
+let traceTimer = null;
+let startTime = Date.now();
+let clockHandle = null;
+let modelsList = [];
+let nixieMode = (localStorage.getItem('amadeus_nixie_mode') !== '0');
+
+// Authentic Steins;Gate / IN-14 Nixie tube wire-cathode vector paths (viewBox 0 0 60 100)
+const NIXIE_PATHS = {
+  0: 'M 30 14 C 46 14, 48 32, 48 50 C 48 68, 46 86, 30 86 C 14 86, 12 68, 12 50 C 12 32, 14 14, 30 14 Z',
+  1: 'M 23 24 L 34 14 L 30 86',
+  2: 'M 15 30 C 17 15, 44 13, 45 29 C 46 43, 30 55, 14 85 L 47 85',
+  3: 'M 16 16 L 45 16 L 26 45 C 43 44, 48 56, 47 68 C 46 81, 37 86, 28 86 C 19 86, 13 79, 13 70',
+  4: 'M 38 86 L 38 15 L 13 62 L 48 62',
+  5: 'M 44 16 L 19 16 L 17 45 C 24 40, 44 41, 46 61 C 48 77, 38 86, 27 86 C 18 86, 13 80, 13 72',
+  6: 'M 41 15 C 25 22, 14 42, 14 63 C 14 79, 22 86, 31 86 C 41 86, 47 77, 47 64 C 47 51, 39 44, 30 44 C 22 44, 16 50, 14 59',
+  7: 'M 15 23 L 15 16 L 46 16 L 24 86',
+  8: 'M 30 47 C 20 47, 16 39, 16 30 C 16 20, 22 14, 30 14 C 38 14, 44 20, 44 30 C 44 39, 40 47, 30 47 C 19 47, 13 56, 13 68 C 13 79, 20 86, 30 86 C 40 86, 47 79, 47 68 C 47 56, 41 47, 30 47 Z',
+  9: 'M 45 36 C 45 48, 38 55, 29 55 C 19 55, 13 47, 13 35 C 13 22, 20 14, 30 14 C 40 14, 46 23, 45 36 L 24 86',
+};
+
+function makeNixieSVG(digit, conf = 1.0, mini = false) {
+  const ghostHtml = mini ? '' : `
+    <g class="nixie-ghost">
+      <line x1="30" y1="9" x2="30" y2="91" stroke-width="1.0" />
+      <line x1="11" y1="50" x2="49" y2="50" stroke-width="0.9" />
+      <path d="${NIXIE_PATHS[0]}" stroke-width="1.35" />
+      <path d="${NIXIE_PATHS[8]}" stroke-width="1.15" />
+    </g>`;
+  if (!digit || !NIXIE_PATHS[digit]) {
+    return `<svg class="nixie-svg" viewBox="0 0 60 100" aria-hidden="true">${ghostHtml}</svg>`;
+  }
+  const dPath = NIXIE_PATHS[digit];
+  // Modulate plasma brightness slightly by confidence during live neural trace
+  const bright = Math.max(0.45, Math.min(1.0, 0.42 + 0.58 * conf));
+  const delay = ((digit * 0.73) % 4.0).toFixed(2);
+  return `<svg class="nixie-svg" viewBox="0 0 60 100" aria-label="${digit}">
+    ${ghostHtml}
+    <g class="nixie-active" style="opacity:${bright.toFixed(2)}; animation-delay:-${delay}s;">
+      <path class="nixie-filament glow-outer" d="${dPath}" />
+      <path class="nixie-filament glow-mid" d="${dPath}" />
+      <path class="nixie-filament glow-inner" d="${dPath}" />
+      <path class="nixie-filament glow-core" d="${dPath}" />
+    </g>
+  </svg>`;
+}
+
+function applyTheme() {
+  document.body.classList.toggle('nixie-mode', nixieMode);
+  const btn = $('themeBtn');
+  if (btn) {
+    btn.textContent = nixieMode ? 'Nixie Tube: ON' : 'Nixie Tube: OFF';
+    btn.classList.toggle('nixie-toggle', nixieMode);
+  }
+  localStorage.setItem('amadeus_nixie_mode', nixieMode ? '1' : '0');
+  buildNumpad();
+  if (board) renderBoard();
+}
+
+const $ = id => document.getElementById(id);
+
+// Pure-Rust WASM Web Worker RPC bridge (replaces local HTTP server for static Vercel hosting!)
+const wasmWorker = new Worker('worker.js');
+let rpcSeq = 1;
+const rpcPending = new Map();
+wasmWorker.onmessage = (ev) => {
+  const { id, ok, data, error } = ev.data;
+  const p = rpcPending.get(id);
+  if (!p) return;
+  rpcPending.delete(id);
+  if (ok) p.resolve(data);
+  else p.reject(new Error(error || 'WASM worker error'));
+};
+function apiCall(path, payload = {}) {
+  return new Promise((resolve, reject) => {
+    const id = rpcSeq++;
+    rpcPending.set(id, { resolve, reject });
+    wasmWorker.postMessage({ id, path, payload });
+  });
+}
+
+function fmtTime(sec) {
+  const m = String(Math.floor(sec / 60)).padStart(2, '0');
+  const s = String(sec % 60).padStart(2, '0');
+  return `${m}:${s}`;
+}
+
+function buildPayload(extra = {}) {
+  return {
+    model: $('modelSel').value,
+    grid_h: board.grid_h,
+    grid_w: board.grid_w,
+    h_run: board.cells.map(c => c[2]),
+    v_run: board.cells.map(c => c[3]),
+    rt: board.runs.map(r => r.target),
+    rl: board.runs.map(r => r.len),
+    fixed: userVals.slice(),
+    ...extra,
+  };
+}
+
+async function init() {
+  $('hintBox').innerHTML = 'Loading <b>amadeus_kakuro.wasm</b> + 1.09 MB neural weights into browser RAM...';
+  const data = await apiCall('/api/models', {});
+  modelsList = data.models || [];
+  const sel = $('modelSel');
+  sel.innerHTML = '';
+  for (const m of modelsList) {
+    const opt = document.createElement('option');
+    opt.value = m.id;
+    opt.textContent = m.label;
+    sel.appendChild(opt);
+  }
+  applyTheme();
+  $('hintBox').innerHTML = 'Click <b>AI Hint</b> to run instant in-browser Rust WASM SIMD inference with Lagrange-gated cell selection.';
+  await loadNewPuzzle();
+  if (clockHandle) clearInterval(clockHandle);
+  clockHandle = setInterval(() => {
+    $('timerInfo').textContent = fmtTime(Math.floor((Date.now() - startTime) / 1000));
+  }, 500);
+}
+
+function buildNumpad() {
+  const pad = $('numpad');
+  pad.innerHTML = '';
+  for (let d = 1; d <= 9; d++) {
+    const b = document.createElement('button');
+    b.className = 'num-key';
+    if (nixieMode) {
+      b.innerHTML = makeNixieSVG(d, 1.0, true);
+      b.title = `Digit ${d}`;
+    } else {
+      b.textContent = d;
+    }
+    b.onclick = () => inputDigit(d);
+    pad.appendChild(b);
+  }
+  const clr = document.createElement('button');
+  clr.className = 'wide';
+  clr.textContent = 'Clear';
+  clr.onclick = () => inputDigit(0);
+  pad.appendChild(clr);
+
+  const pen = document.createElement('button');
+  pen.id = 'pencilBtn';
+  pen.className = 'wide' + (pencilMode ? ' active-toggle' : '');
+  pen.textContent = 'Pencil (N)';
+  pen.onclick = togglePencil;
+  pad.appendChild(pen);
+
+  const undo = document.createElement('button');
+  undo.className = 'wide';
+  undo.textContent = 'Undo';
+  undo.onclick = doUndo;
+  pad.appendChild(undo);
+
+  const reset = document.createElement('button');
+  reset.className = 'wide';
+  reset.textContent = 'Reset';
+  reset.onclick = resetBoard;
+  pad.appendChild(reset);
+}
+
+function togglePencil() {
+  pencilMode = !pencilMode;
+  $('pencilBtn').classList.toggle('active-toggle', pencilMode);
+}
+
+async function loadNewPuzzle() {
+  stopTrace();
+  $('newBtn').disabled = true;
+  $('metaInfo').textContent = 'Generating unique board in browser Rust WASM...';
+  const size = parseInt($('sizeSel').value, 10);
+  const diff = $('diffSel').value;
+  try {
+    board = await apiCall('/api/new', { size, diff });
+    userVals = new Array(board.m).fill(0);
+    aiMarked = new Array(board.m).fill(false);
+    oracleWrong = new Array(board.m).fill(false);
+    ac3Stalled = new Array(board.m).fill(false);
+    pencils = Array.from({ length: board.m }, () => new Set());
+    undoStack = [];
+    selectedCell = 0;
+    lastHint = null;
+    startTime = Date.now();
+    $('applyHintBtn').disabled = true;
+    $('winBanner').classList.remove('show');
+    $('hintBox').innerHTML = 'Click <b>AI Hint</b> to run instant in-browser Rust WASM SIMD inference with Lagrange-gated cell selection.';
+    $('solveBox').innerHTML = 'Test how ZeroBP, Online CLS, Exact BPTT, and classical algorithms perform on this board!';
+    $('algoBox').innerHTML = 'Use <b>Pure AC-3</b> to expose the exact Non-AC-3 / Box core in purple, <b>Exact MRV</b> for symbolic ground truth, or <b>Check My Moves</b> to spot wrong cells immediately.';
+    $('inspectorBox').innerHTML = 'Select a cell &amp; click <b>AI Hint</b> to inspect its top-3 neural digit probabilities and Lagrange pressures.';
+
+    const badge = $('regimeBadge');
+    badge.textContent = board.difficulty === 'hard'
+      ? `HARD (Non-AC-3 / Box)`
+      : `${board.difficulty.toUpperCase()} (AC-3: ${board.ac3_passes}p)`;
+    badge.className = `pill ${board.difficulty === 'hard' ? 'hard' : board.difficulty === 'medium' ? 'med' : 'easy'}`;
+    $('metaInfo').textContent = `${board.grid_h}×${board.grid_w} · ${board.m} cells · ${board.r} runs · gen ${board.gen_ms.toFixed(1)} ms`;
+    renderBoard();
+  } finally {
+    $('newBtn').disabled = false;
+  }
+}
+
+function computeConflicts(vals) {
+  const bad = new Array(board.m).fill(false);
+  const rSum = new Array(board.r).fill(0);
+  const rCnt = new Array(board.r).fill(0);
+  const rSeen = Array.from({ length: board.r }, () => ({}));
+  for (let i = 0; i < board.m; i++) {
+    const d = vals[i];
+    if (d <= 0) continue;
+    const h = board.cells[i][2], v = board.cells[i][3];
+    rSum[h] += d; rCnt[h]++;
+    rSum[v] += d; rCnt[v]++;
+    (rSeen[h][d] = rSeen[h][d] || []).push(i);
+    (rSeen[v][d] = rSeen[v][d] || []).push(i);
+  }
+  for (let rid = 0; rid < board.r; rid++) {
+    for (const d in rSeen[rid]) {
+      if (rSeen[rid][d].length > 1) {
+        for (const ci of rSeen[rid][d]) bad[ci] = true;
+      }
+    }
+    const rt = board.runs[rid].target, rl = board.runs[rid].len;
+    if ((rCnt[rid] === rl && rSum[rid] !== rt) || (rCnt[rid] < rl && rSum[rid] >= rt)) {
+      for (let i = 0; i < board.m; i++) {
+        if (board.cells[i][2] === rid || board.cells[i][3] === rid) bad[i] = true;
+      }
+    }
+  }
+  let allFilled = true;
+  for (let i = 0; i < board.m; i++) if (vals[i] === 0) allFilled = false;
+  const anyBad = bad.some(Boolean);
+  return { bad, solved: allFilled && !anyBad };
+}
+
+function nuColor(nu, viol) {
+  if (viol !== undefined && viol < 0.08 && Math.abs(nu) < 0.15) return 'rgba(34, 197, 94, 0.35)';
+  const a = Math.min(0.75, Math.abs(nu) / 2.2);
+  if (a < 0.05) return 'transparent';
+  return nu > 0 ? `rgba(239, 68, 68, ${a.toFixed(2)})` : `rgba(56, 189, 248, ${a.toFixed(2)})`;
+}
+
+function renderBoard() {
+  if (!board) return;
+  const gh = board.grid_h, gw = board.grid_w;
+  const cellSz = gh <= 6 ? 60 : gh <= 8 ? 52 : gh === 9 ? 46 : 42;
+  const grid = $('boardGrid');
+  grid.style.setProperty('--cell-sz', `${cellSz}px`);
+  grid.style.gridTemplateColumns = `repeat(${gw}, ${cellSz}px)`;
+  grid.innerHTML = '';
+
+  const whiteAt = {};
+  for (let i = 0; i < board.m; i++) {
+    whiteAt[`${board.cells[i][0]},${board.cells[i][1]}`] = i;
+  }
+  const clueAt = {};
+  for (const rn of board.runs) {
+    const key = `${rn.r},${rn.c}`;
+    if (!clueAt[key]) clueAt[key] = {};
+    if (rn.dir === 'H') clueAt[key].across = rn;
+    else clueAt[key].down = rn;
+  }
+
+  const inTrace = traceData !== null;
+  const frame = inTrace ? traceData.frames[traceIdx] : null;
+  const activeVals = inTrace ? frame.preds : userVals;
+  const { bad, solved } = computeConflicts(userVals);
+  $('winBanner').classList.toggle('show', !inTrace && solved);
+
+  const filledCnt = userVals.filter(v => v > 0).length;
+  $('progressInfo').textContent = `${filledCnt} / ${board.m} cells`;
+
+  const selH = selectedCell >= 0 ? board.cells[selectedCell][2] : -1;
+  const selV = selectedCell >= 0 ? board.cells[selectedCell][3] : -1;
+  const nuArr = inTrace ? frame.nu_r : (lastHint ? lastHint.nu_r : null);
+  const violArr = inTrace ? frame.run_viol : null;
+
+  for (let r = 0; r < gh; r++) {
+    for (let c = 0; c < gw; c++) {
+      const key = `${r},${c}`;
+      const div = document.createElement('div');
+      if (whiteAt[key] !== undefined) {
+        const ci = whiteAt[key];
+        div.className = 'tile white';
+        if (ci === selectedCell) div.classList.add('selected');
+        else if (board.cells[ci][2] === selH || board.cells[ci][3] === selV) div.classList.add('peer');
+        if (!inTrace && lastHint && lastHint.best_cell === ci) div.classList.add('hint-cell');
+        if (!inTrace && bad[ci]) div.classList.add('conflict');
+        if (!inTrace && oracleWrong[ci]) div.classList.add('oracle-wrong');
+        if (!inTrace && ac3Stalled[ci]) div.classList.add('ac3-stalled');
+        if (!inTrace && aiMarked[ci]) div.classList.add('ai-filled');
+        if (inTrace) div.classList.add('trace-cell');
+
+        const val = activeVals[ci];
+        const cf = inTrace ? frame.confs[ci] : 1.0;
+        if (nixieMode) {
+          if (val > 0) {
+            div.classList.add('lit');
+            div.innerHTML = makeNixieSVG(val, cf, false) + '<span class="ai-dot" title="Filled by AI"></span>';
+          } else if (!inTrace && pencils[ci].size > 0) {
+            div.innerHTML = makeNixieSVG(0, 0, false);
+            const pg = document.createElement('div');
+            pg.className = 'pencil-grid';
+            pg.style.position = 'absolute';
+            for (let d = 1; d <= 9; d++) {
+              const sp = document.createElement('span');
+              sp.textContent = pencils[ci].has(d) ? d : '';
+              pg.appendChild(sp);
+            }
+            div.appendChild(pg);
+          } else {
+            div.innerHTML = makeNixieSVG(0, 0, false);
+          }
+        } else {
+          if (val > 0) {
+            div.textContent = val;
+          } else if (!inTrace && pencils[ci].size > 0) {
+            const pg = document.createElement('div');
+            pg.className = 'pencil-grid';
+            for (let d = 1; d <= 9; d++) {
+              const sp = document.createElement('span');
+              sp.textContent = pencils[ci].has(d) ? d : '';
+              pg.appendChild(sp);
+            }
+            div.appendChild(pg);
+          }
+        }
+
+        if (inTrace) {
+          const bar = document.createElement('div');
+          bar.className = 'cell-conf-bar';
+          const fill = document.createElement('div');
+          fill.className = 'cell-conf-fill';
+          fill.style.width = `${Math.round(cf * 100)}%`;
+          fill.style.background = nixieMode
+            ? (cf > 0.85 ? '#ffae33' : cf > 0.55 ? '#ff7714' : '#a84312')
+            : (cf > 0.85 ? '#22c55e' : cf > 0.55 ? '#38bdf8' : '#f59e0b');
+          bar.appendChild(fill);
+          div.appendChild(bar);
+        }
+
+        div.onclick = () => {
+          selectedCell = ci;
+          renderBoard();
+          updateInspector();
+        };
+      } else if (clueAt[key]) {
+        const cl = clueAt[key];
+        div.className = 'tile clue';
+        div.innerHTML = `<svg viewBox="0 0 100 100" preserveAspectRatio="none"><line x1="0" y1="0" x2="100" y2="100" stroke="#334155" stroke-width="2.5"/></svg>`;
+        if (cl.across) {
+          const sp = document.createElement('span');
+          sp.className = 'clue-val clue-across';
+          sp.textContent = cl.across.target;
+          if (nuArr) {
+            sp.style.background = nuColor(nuArr[cl.across.id], violArr ? violArr[cl.across.id] : undefined);
+            sp.title = `Across T=${cl.across.target} (L=${cl.across.len}) | nu_r=${nuArr[cl.across.id].toFixed(2)}`;
+          }
+          div.appendChild(sp);
+        }
+        if (cl.down) {
+          const sp = document.createElement('span');
+          sp.className = 'clue-val clue-down';
+          sp.textContent = cl.down.target;
+          if (nuArr) {
+            sp.style.background = nuColor(nuArr[cl.down.id], violArr ? violArr[cl.down.id] : undefined);
+            sp.title = `Down T=${cl.down.target} (L=${cl.down.len}) | nu_r=${nuArr[cl.down.id].toFixed(2)}`;
+          }
+          div.appendChild(sp);
+        }
+      } else {
+        div.className = 'tile solid';
+      }
+      grid.appendChild(div);
+    }
+  }
+}
+
+function inputDigit(d) {
+  if (!board || selectedCell < 0 || traceData !== null) return;
+  if (pencilMode && d > 0) {
+    if (userVals[selectedCell] > 0) return;
+    if (pencils[selectedCell].has(d)) pencils[selectedCell].delete(d);
+    else pencils[selectedCell].add(d);
+    renderBoard();
+    return;
+  }
+  undoStack.push({ ci: selectedCell, prev: userVals[selectedCell], prevAi: aiMarked[selectedCell] });
+  userVals[selectedCell] = d;
+  aiMarked[selectedCell] = false;
+  oracleWrong[selectedCell] = false;
+  ac3Stalled[selectedCell] = false;
+  if (d > 0) pencils[selectedCell].clear();
+  lastHint = null;
+  $('applyHintBtn').disabled = true;
+  renderBoard();
+  updateInspector();
+
+}
+
+function doUndo() {
+  if (!undoStack.length || traceData !== null) return;
+  const u = undoStack.pop();
+  if (u.batch) {
+    for (const item of u.batch) {
+      userVals[item.ci] = item.prev;
+      aiMarked[item.ci] = item.prevAi;
+    }
+  } else {
+    userVals[u.ci] = u.prev;
+    aiMarked[u.ci] = u.prevAi;
+    selectedCell = u.ci;
+  }
+  renderBoard();
+}
+
+function resetBoard() {
+  if (!board) return;
+  stopTrace();
+  userVals.fill(0);
+  aiMarked.fill(false);
+  oracleWrong.fill(false);
+  ac3Stalled.fill(false);
+  pencils.forEach(s => s.clear());
+  undoStack = [];
+  lastHint = null;
+  $('applyHintBtn').disabled = true;
+  renderBoard();
+}
+
+function updateInspector() {
+  if (!board || selectedCell < 0 || !lastHint || !lastHint.top3) return;
+  const ci = selectedCell;
+  const [r, c, h, v] = board.cells[ci];
+  const t3 = lastHint.top3[ci];
+  const nuh = lastHint.nu_r[h], nuv = lastHint.nu_r[v];
+  let html = `<b>Cell (${r},${c})</b> · Across T=${board.runs[h].target} (nu=${nuh.toFixed(2)}) · Down T=${board.runs[v].target} (nu=${nuv.toFixed(2)})`;
+  for (const [dig, p] of t3) {
+    const pct = (p * 100).toFixed(1);
+    html += `<div class="prob-row"><span style="width:20px;font-weight:700;">${dig}</span><div class="prob-bar-bg"><div class="prob-bar-fg" style="width:${pct}%"></div></div><span style="width:44px;text-align:right;">${pct}%</span></div>`;
+  }
+  $('inspectorBox').innerHTML = html;
+}
+
+async function runHint() {
+  if (!board) return;
+  stopTrace();
+  $('hintBtn').disabled = true;
+  try {
+    lastHint = await apiCall('/api/hint', buildPayload({ steps: 32 }));
+    $('modelLatency').textContent = `${lastHint.ms.toFixed(1)} ms`;
+    if (lastHint.best_cell >= 0) {
+      selectedCell = lastHint.best_cell;
+      const [r, c] = board.cells[lastHint.best_cell];
+      const confPct = (lastHint.best_conf * 100).toFixed(1);
+      $('hintBox').innerHTML =
+        `Recommended: <b>Cell (${r},${c}) = ${lastHint.best_digit}</b><br>` +
+        `Confidence: <b>${confPct}%</b> · g=nu score: <b>${lastHint.best_score.toFixed(3)}</b> · ` +
+        `Rust WASM: <b>${lastHint.ms.toFixed(1)} ms</b> (K=${lastHint.used_steps})` +
+        (lastHint.solved ? `<br><span style="color:#86efac;">1-shot attractor already solved full board!</span>` : '');
+      $('applyHintBtn').disabled = false;
+    } else {
+      $('hintBox').textContent = 'Board already filled!';
+      $('applyHintBtn').disabled = true;
+    }
+    renderBoard();
+    updateInspector();
+  } finally {
+    $('hintBtn').disabled = false;
+  }
+}
+
+function applyHint() {
+  if (!lastHint || lastHint.best_cell < 0) return;
+  const ci = lastHint.best_cell;
+  undoStack.push({ ci, prev: userVals[ci], prevAi: aiMarked[ci] });
+  userVals[ci] = lastHint.best_digit;
+  aiMarked[ci] = true;
+  pencils[ci].clear();
+  selectedCell = ci;
+  lastHint = null;
+  $('applyHintBtn').disabled = true;
+  renderBoard();
+}
+
+async function runTrace() {
+  if (!board) return;
+  stopTrace();
+  $('traceBtn').disabled = true;
+  try {
+    const useBlank = $('fromBlankChk').checked;
+    traceData = await apiCall('/api/trace', buildPayload({
+      steps: 48,
+      fixed: useBlank ? new Array(board.m).fill(0) : userVals.slice(),
+    }));
+    $('modelLatency').textContent = `${traceData.ms.toFixed(1)} ms`;
+    traceIdx = 0;
+    $('traceSlider').max = traceData.frames.length - 1;
+    $('traceSlider').value = 0;
+    $('traceSlider').disabled = false;
+    $('playPauseBtn').disabled = false;
+    $('exitTraceBtn').disabled = false;
+    renderTraceFrame();
+    startTracePlayback();
+  } finally {
+    $('traceBtn').disabled = false;
+  }
+}
+
+function renderTraceFrame() {
+  if (!traceData) return;
+  const f = traceData.frames[traceIdx];
+  $('traceSlider').value = traceIdx;
+  $('traceStepLbl').textContent = `k = ${f.k}`;
+  $('traceMeta').innerHTML =
+    `Model: <b>${traceData.model}</b> · Step <b>k = ${f.k}/${traceData.frames.length}</b> · ` +
+    `Soft Energy: <b>${f.energy.toFixed(2)}</b> · ` +
+    (f.solved ? `<b style="color:#86efac;">SOLVED!</b>` : `<span style="color:#fde68a;">relaxing...</span>`) +
+    `<br><span style="color:var(--muted);">Full 48-step trace computed in ${traceData.ms.toFixed(1)} ms (Rust WASM SIMD)</span>`;
+  renderBoard();
+}
+
+function startTracePlayback() {
+  if (traceTimer) clearInterval(traceTimer);
+  $('playPauseBtn').textContent = 'Pause';
+  traceTimer = setInterval(() => {
+    if (!traceData) return;
+    if (traceIdx < traceData.frames.length - 1) {
+      traceIdx++;
+      renderTraceFrame();
+      if (traceData.frames[traceIdx].solved) {
+        clearInterval(traceTimer);
+        traceTimer = null;
+        $('playPauseBtn').textContent = 'Play';
+      }
+    } else {
+      clearInterval(traceTimer);
+      traceTimer = null;
+      $('playPauseBtn').textContent = 'Play';
+    }
+  }, 140);
+}
+
+function stopTrace() {
+  if (traceTimer) { clearInterval(traceTimer); traceTimer = null; }
+  traceData = null;
+  $('traceSlider').disabled = true;
+  $('playPauseBtn').disabled = true;
+  $('exitTraceBtn').disabled = true;
+  $('playPauseBtn').textContent = 'Play';
+  $('traceStepLbl').textContent = 'k = —';
+  renderBoard();
+}
+
+async function runSolver(mode) {
+  if (!board) return;
+  stopTrace();
+  const fromBlank = $('fromBlankChk').checked ? 1 : 0;
+  $('solveBox').textContent = `Running ${mode} in browser Rust WASM SIMD...`;
+  const data = await apiCall('/api/solve', buildPayload({ mode, from_blank: fromBlank }));
+  if (data.tt_unsupported) {
+    $('solveBox').innerHTML = `<b>${data.model}</b>: TT-eprop is currently implemented for DeltaNet models (select <code>online_c2_cls</code>, <code>amadeus_live</code>, <code>v2_eprop_8k</code>, or <code>v2_bptt_8k</code>).`;
+    return;
+  }
+  $('modelLatency').textContent = `${data.ms.toFixed(1)} ms`;
+  oracleWrong.fill(false);
+  ac3Stalled.fill(false);
+  for (let i = 0; i < board.m; i++) {
+    if (fromBlank || userVals[i] === 0) {
+      userVals[i] = data.preds[i];
+      aiMarked[i] = true;
+    }
+  }
+  lastHint = { best_cell: -1, nu_r: data.nu_r };
+  const ttExtra = mode === 'tt_eprop'
+    ? `<br>Fast-Weight Bursts: <b>${data.bursts_used}/10</b> · Energy: <b>${data.energy_start.toFixed(4)} → ${data.energy_end.toFixed(4)}</b> · <i>0% forgetting (W_slow untouched)</i>`
+    : mode === 'repair'
+      ? `<br>Tries used: <b>${data.rounds_used}/${data.max_rounds || 10}</b> · Kept valid cells per try: <b>${(data.kept_hist || []).map((k, i) => `T${i+1}:${k}/${board.m}`).join(' → ')}</b>`
+      : '';
+  $('solveBox').innerHTML =
+    `<b>${data.model}</b> [${mode}] → ` +
+    (data.solved ? `<b style="color:#86efac;">SOLVED!</b>` : `<b style="color:#fca5a5;">STALLED (violations highlighted)</b>`) +
+    `<br>Total steps: <b>K=${data.used_steps}</b> · Latency: <b>${data.ms.toFixed(2)} ms</b>` + ttExtra;
+  renderBoard();
+}
+
+async function runAlgo(algo) {
+  if (!board) return;
+  stopTrace();
+  const fromBlank = $('fromBlankChk').checked ? 1 : 0;
+  $('algoBox').textContent = `Running pure algorithmic ${algo.toUpperCase()} in browser Rust WASM...`;
+  const data = await apiCall('/api/algo', buildPayload({ algo, from_blank: fromBlank }));
+  oracleWrong.fill(false);
+  ac3Stalled.fill(false);
+  if (algo === 'ac3') {
+    for (let i = 0; i < board.m; i++) {
+      if (fromBlank) {
+        userVals[i] = data.preds[i];
+        aiMarked[i] = data.preds[i] > 0;
+      } else if (userVals[i] === 0 && data.preds[i] > 0) {
+        userVals[i] = data.preds[i];
+        aiMarked[i] = true;
+      }
+      if (data.preds[i] === 0) ac3Stalled[i] = true;
+    }
+    $('algoBox').innerHTML =
+      `<b>Algo: Pure AC-3 (0 search)</b> → ` +
+      (data.contradiction
+        ? `<b style="color:#fca5a5;">CONTRADICTION</b> (your placed digits have a hidden conflict!)`
+        : data.solved
+          ? `<b style="color:#86efac;">SOLVED</b> (${data.passes} passes · <b>${data.ms.toFixed(3)} ms</b>)`
+          : `<b style="color:#d8b4fe;">STALLED</b> (${data.resolved}/${board.m} deduced, <b>${data.stalled} purple Box/Hard cells left</b> · ${data.passes}p · <b>${data.ms.toFixed(3)} ms</b>)`);
+  } else {
+    if (data.solved) {
+      for (let i = 0; i < board.m; i++) {
+        if (fromBlank || userVals[i] === 0) {
+          userVals[i] = data.preds[i];
+          aiMarked[i] = true;
+        }
+      }
+      $('algoBox').innerHTML =
+        `<b>Algo: Exact MRV Oracle</b> → <b style="color:#86efac;">SOLVED!</b><br>` +
+        `Search nodes: <b>${data.nodes}</b> · Backtracks: <b>${data.backtracks}</b> · Latency: <b>${data.ms.toFixed(3)} ms</b>`;
+    } else {
+      $('algoBox').innerHTML =
+        `<b>Algo: Exact MRV Oracle</b> → <b style="color:#fca5a5;">UNSOLVABLE from current moves</b> (nodes=${data.nodes}, ${data.ms.toFixed(3)} ms). Click <b>Check My Moves</b> to find the wrong cell!`;
+    }
+  }
+  renderBoard();
+}
+
+function checkMyMoves() {
+  if (!board) return;
+  stopTrace();
+  oracleWrong.fill(false);
+  ac3Stalled.fill(false);
+  let placed = 0, wrong = 0;
+  const wrongList = [];
+  for (let i = 0; i < board.m; i++) {
+    if (userVals[i] > 0) {
+      placed++;
+      if (userVals[i] !== board.cells[i][4]) {
+        oracleWrong[i] = true;
+        wrong++;
+        wrongList.push(`(${board.cells[i][0]},${board.cells[i][1]})`);
+      }
+    }
+  }
+  if (placed === 0) {
+    $('algoBox').innerHTML = 'No digits placed yet — enter some moves first!';
+  } else if (wrong === 0) {
+    $('algoBox').innerHTML = `<b style="color:#86efac;">All ${placed}/${board.m} placed cells are 100% CORRECT!</b> (${board.m - placed} left)`;
+  } else {
+    $('algoBox').innerHTML =
+      `<b style="color:#fb923c;">${wrong} of ${placed} placed cells are WRONG</b> (highlighted in orange — blanks untouched):<br>` +
+      `<span style="color:var(--muted);">${wrongList.slice(0, 12).join(', ')}${wrongList.length > 12 ? ' ...' : ''}</span>`;
+  }
+  renderBoard();
+}
+
+function removeWrongMoves() {
+  if (!board) return;
+  stopTrace();
+  oracleWrong.fill(false);
+  ac3Stalled.fill(false);
+  const removed = [];
+  let kept = 0;
+  for (let i = 0; i < board.m; i++) {
+    if (userVals[i] > 0) {
+      if (userVals[i] !== board.cells[i][4]) {
+        removed.push({ ci: i, prev: userVals[i], prevAi: aiMarked[i] });
+        userVals[i] = 0;
+        aiMarked[i] = false;
+      } else {
+        kept++;
+      }
+    }
+  }
+  if (removed.length === 0) {
+    $('algoBox').innerHTML = kept === 0
+      ? 'No digits placed yet — nothing to remove.'
+      : `<b style="color:#86efac;">0 wrong cells found!</b> All ${kept}/${board.m} placed cells are correct.`;
+  } else {
+    undoStack.push({ batch: removed });
+    const coords = removed.map(x => `(${board.cells[x.ci][0]},${board.cells[x.ci][1]})`);
+    $('algoBox').innerHTML =
+      `<b style="color:#fb923c;">Removed ${removed.length} wrong cell${removed.length === 1 ? '' : 's'}</b> — kept <b style="color:#86efac;">${kept}/${board.m}</b> correct (Ctrl+Z to undo):<br>` +
+      `<span style="color:var(--muted);">${coords.slice(0, 12).join(', ')}${coords.length > 12 ? ' ...' : ''}</span>`;
+  }
+  lastHint = null;
+  $('applyHintBtn').disabled = true;
+  renderBoard();
+}
+
+async function compareAllModels() {
+  if (!board || !modelsList.length) return;
+  stopTrace();
+  $('compareAllBtn').disabled = true;
+
+  const state = {
+    ac3: '<span style="color:var(--muted);">running...</span>',
+    mrv: '<span style="color:var(--muted);">running...</span>',
+  };
+  for (const m of modelsList) {
+    state[`${m.id}_1`] = '<span style="color:var(--muted);">running...</span>';
+    state[`${m.id}_rep`] = '<span style="color:var(--muted);">running...</span>';
+    state[`${m.id}_tt`] = m.tt_eprop ? '<span style="color:var(--muted);">running...</span>' : '<span style="color:var(--muted);">n/a</span>';
+    state[`${m.id}_2`] = '<span style="color:var(--muted);">running...</span>';
+  }
+  const renderTable = () => {
+    let rows = '';
+    rows += `<tr><td><b>Algo: Pure AC-3</b></td><td colspan="4">${state.ac3}</td></tr>`;
+    rows += `<tr><td><b>Algo: Exact MRV</b></td><td colspan="4">${state.mrv}</td></tr>`;
+    for (const m of modelsList) {
+      rows += `<tr><td><b>${m.id}</b></td><td>${state[`${m.id}_1`]}</td><td>${state[`${m.id}_rep`]}</td><td>${state[`${m.id}_tt`]}</td><td>${state[`${m.id}_2`]}</td></tr>`;
+    }
+    $('solveBox').innerHTML =
+      `<table class="cmp-table"><tr><th>Solver</th><th>1-Shot</th><th>Erase&amp;Retry</th><th>TT-eprop</th><th>B=2 Bif</th></tr>${rows}</table>`;
+  };
+  const fmt = r => r.solved
+    ? `<span style="color:#86efac;">SOLVED</span> (K=${r.used_steps}, ${r.ms.toFixed(0)}ms)`
+    : `<span style="color:#fca5a5;">FAIL</span> (${r.ms.toFixed(0)}ms)`;
+  const fmtRep = r => r.solved
+    ? `<span style="color:#86efac;">SOLVED</span> (T${r.rounds_used}, ${r.ms.toFixed(0)}ms)`
+    : `<span style="color:#fca5a5;">FAIL</span> (${r.max_rounds || 10}T, ${r.ms.toFixed(0)}ms)`;
+  const fmtTt = r => r.tt_unsupported
+    ? `<span style="color:var(--muted);">n/a</span>`
+    : r.solved
+      ? `<span style="color:#86efac;">SOLVED</span> (${r.bursts_used}b, K=${r.used_steps}, ${r.ms.toFixed(0)}ms)`
+      : `<span style="color:#fca5a5;">FAIL</span> (E:${r.energy_end.toFixed(2)}, ${r.ms.toFixed(0)}ms)`;
+
+  renderTable();
+  const jobs = [];
+
+  jobs.push(
+    apiCall('/api/algo', buildPayload({ algo: 'ac3', from_blank: 1 })).then(rac => {
+      state.ac3 = rac.solved
+        ? `<span style="color:#86efac;">SOLVED</span> (${rac.passes}p, ${rac.ms.toFixed(2)}ms)`
+        : `<span style="color:#d8b4fe;">STALLED</span> (${rac.stalled}/${board.m} left, ${rac.ms.toFixed(2)}ms)`;
+      renderTable();
+    })
+  );
+  jobs.push(
+    apiCall('/api/algo', buildPayload({ algo: 'mrv', from_blank: 1 })).then(rmrv => {
+      state.mrv = rmrv.solved
+        ? `<span style="color:#86efac;">SOLVED</span> (${rmrv.nodes} nodes, ${rmrv.backtracks} bt, ${rmrv.ms.toFixed(2)}ms)`
+        : `<span style="color:#fca5a5;">FAIL</span>`;
+      renderTable();
+    })
+  );
+  for (const m of modelsList) {
+    jobs.push(apiCall('/api/solve', buildPayload({ model: m.id, mode: 'oneshot', from_blank: 1 })).then(r1 => { state[`${m.id}_1`] = fmt(r1); renderTable(); }));
+    jobs.push(apiCall('/api/solve', buildPayload({ model: m.id, mode: 'repair', from_blank: 1 })).then(rrep => { state[`${m.id}_rep`] = fmtRep(rrep); renderTable(); }));
+    if (m.tt_eprop) {
+      jobs.push(apiCall('/api/solve', buildPayload({ model: m.id, mode: 'tt_eprop', from_blank: 1 })).then(rtt => { state[`${m.id}_tt`] = fmtTt(rtt); renderTable(); }));
+    }
+    jobs.push(apiCall('/api/solve', buildPayload({ model: m.id, mode: 'bifurcate', from_blank: 1 })).then(r2 => { state[`${m.id}_2`] = fmt(r2); renderTable(); }));
+  }
+
+  try {
+    await Promise.all(jobs);
+  } finally {
+    $('compareAllBtn').disabled = false;
+  }
+}
+
+document.addEventListener('keydown', e => {
+  if (!board) return;
+  if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
+  if (e.key >= '1' && e.key <= '9') { inputDigit(parseInt(e.key, 10)); return; }
+  if (e.key === 'Backspace' || e.key === 'Delete' || e.key === '0') { inputDigit(0); return; }
+  if (e.key === 'n' || e.key === 'N') { togglePencil(); return; }
+  if (e.key === 'h' || e.key === 'H') { runHint(); return; }
+  if (e.key === 'Enter' && !$('applyHintBtn').disabled) { applyHint(); return; }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); doUndo(); return; }
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key) && selectedCell >= 0) {
+    e.preventDefault();
+    const [sr, sc] = board.cells[selectedCell];
+    const dr = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0;
+    const dc = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
+    let nr = sr + dr, nc = sc + dc;
+    while (nr >= 1 && nr < board.grid_h && nc >= 1 && nc < board.grid_w) {
+      const idx = board.cells.findIndex(x => x[0] === nr && x[1] === nc);
+      if (idx >= 0) { selectedCell = idx; renderBoard(); updateInspector(); break; }
+      nr += dr; nc += dc;
+    }
+  }
+});
+
+$('themeBtn').onclick = () => { nixieMode = !nixieMode; applyTheme(); };
+$('newBtn').onclick = loadNewPuzzle;
+$('hintBtn').onclick = runHint;
+$('applyHintBtn').onclick = applyHint;
+$('traceBtn').onclick = runTrace;
+$('exitTraceBtn').onclick = stopTrace;
+$('playPauseBtn').onclick = () => {
+  if (!traceData) return;
+  if (traceTimer) { clearInterval(traceTimer); traceTimer = null; $('playPauseBtn').textContent = 'Play'; }
+  else { if (traceIdx >= traceData.frames.length - 1) traceIdx = 0; startTracePlayback(); }
+};
+$('traceSlider').oninput = e => {
+  if (traceTimer) { clearInterval(traceTimer); traceTimer = null; $('playPauseBtn').textContent = 'Play'; }
+  traceIdx = parseInt(e.target.value, 10);
+  renderTraceFrame();
+};
+$('solve1ShotBtn').onclick = () => runSolver('oneshot');
+$('solveBifBtn').onclick = () => runSolver('bifurcate');
+$('solveIterBtn').onclick = () => runSolver('iter_nu');
+$('solveRevBtn').onclick = () => runSolver('reviter');
+$('solveRepairBtn').onclick = () => runSolver('repair');
+$('solveTtBtn').onclick = () => runSolver('tt_eprop');
+$('compareAllBtn').onclick = compareAllModels;
+$('algoAc3Btn').onclick = () => runAlgo('ac3');
+$('algoMrvBtn').onclick = () => runAlgo('mrv');
+$('checkOracleBtn').onclick = checkMyMoves;
+$('removeWrongBtn').onclick = removeWrongMoves;
+
+init();
+</script>
+</body>
+</html>

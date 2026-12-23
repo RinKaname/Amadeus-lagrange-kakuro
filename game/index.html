@@ -830,8 +830,34 @@
         <button id="solveIterBtn">g=nu Iter</button>
         <button id="solveRevBtn">RevIter (maxR=8)</button>
       </div>
+      <div class="btn-grid">
+        <button class="primary" id="solveRepairBtn" title="Your idea (H-KAKURO-10): Fill board -> check Kakuro rules -> erase broken rows/cols -> retry up to 10 tries with repeat-loop digit ban (zero answer key, zero algorithmic solving!)">Erase &amp; Retry (10 Tries)</button>
+        <button class="primary" id="solveTtBtn" title="H-KAKURO-9: Adapts temporary MIMO+Head fast weights DURING inference purely from unsupervised Kakuro constraint energy (ZERO labels, ZERO MRV, 0.0% forgetting!)">TT-eprop (Learn@Infer)</button>
+      </div>
       <button id="compareAllBtn">Compare All (Algo + Neural)</button>
       <div id="solveBox" class="status-box">Test how ZeroBP, Online CLS, Exact BPTT, and classical algorithms perform on this board!</div>
+    </div>
+
+    <div class="card">
+      <h2>Live Zero-BP Learning <span id="liveBadge" class="pill ok">Pure Rust e-prop</span></h2>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <button class="primary" id="learnBoardBtn" style="flex:1;" title="Train amadeus_live in pure Rust (4x symmetry + Hippocampal Replay + L2 anchor)">Learn This Board (ZeroBP)</button>
+        <select id="learnStepsSel" style="width:104px;" title="ZeroBP CLS steps (model.md Sec 6: 1 step default to prevent overfitting)">
+          <option value="1" selected>1 step (CLS)</option>
+          <option value="2">2 steps</option>
+          <option value="3">3 steps (max)</option>
+        </select>
+      </div>
+      <label style="font-size:12px; color:var(--muted); display:flex; align-items:center; gap:6px; cursor:pointer;">
+        <input type="checkbox" id="autoLearnChk" /> Auto-learn when I solve a puzzle
+      </label>
+      <div class="btn-grid">
+        <button id="saveLiveBtn" title="Export evolved weights to checkpoints/amadeus_lagrange_kakuro_live_learned.safetensors">Save .safetensors</button>
+        <button id="resetLiveBtn" title="Reset amadeus_live back to online_c2_cls base weights">Reset Live Weights</button>
+      </div>
+      <div id="liveBox" class="status-box">
+        Trains <b>amadeus_live</b> in <b>100% pure Rust</b> (zero PyTorch, zero autograd, Kolen-Pollack + Weight Mirroring + Hippocampal Replay). Solve a board — or click <b>Learn This Board</b> directly to let MRV teach it!
+      </div>
     </div>
 
     <div class="card">
@@ -840,7 +866,10 @@
         <button id="algoAc3Btn" title="Pure Combinatorial AC-3/GAC (zero backtracking) — highlights exact stalled Box core in purple">Algo: Pure AC-3</button>
         <button id="algoMrvBtn" title="Exact MRV Backtracking Symbolic Oracle (100% solve)">Algo: Exact MRV</button>
       </div>
-      <button id="checkOracleBtn" class="gold" title="Check your placed digits against the exact unique solution without spoiling blanks">Check My Moves (Oracle)</button>
+      <div class="btn-grid">
+        <button id="checkOracleBtn" class="gold" title="Check your placed digits against the exact unique solution without spoiling blanks">Check My Moves</button>
+        <button id="removeWrongBtn" title="Erase only the wrong placed cells and keep all correct digits (supports Ctrl+Z undo)">Remove Wrong Cells</button>
+      </div>
       <div id="algoBox" class="status-box">Use <b>Pure AC-3</b> to expose the exact Non-AC-3 / Box core in purple, <b>Exact MRV</b> for symbolic ground truth, or <b>Check My Moves</b> to spot wrong cells immediately.</div>
     </div>
 
@@ -957,6 +986,7 @@ async function init() {
     sel.appendChild(opt);
   }
   applyTheme();
+  refreshLiveStatus();
   await loadNewPuzzle();
   if (clockHandle) clearInterval(clockHandle);
   clockHandle = setInterval(() => {
@@ -1246,14 +1276,25 @@ function inputDigit(d) {
   $('applyHintBtn').disabled = true;
   renderBoard();
   updateInspector();
+  if ($('autoLearnChk').checked && autoLearnedBoardId !== board && computeConflicts(userVals).solved) {
+    autoLearnedBoardId = board;
+    learnCurrentBoard(true);
+  }
 }
 
 function doUndo() {
   if (!undoStack.length || traceData !== null) return;
   const u = undoStack.pop();
-  userVals[u.ci] = u.prev;
-  aiMarked[u.ci] = u.prevAi;
-  selectedCell = u.ci;
+  if (u.batch) {
+    for (const item of u.batch) {
+      userVals[item.ci] = item.prev;
+      aiMarked[item.ci] = item.prevAi;
+    }
+  } else {
+    userVals[u.ci] = u.prev;
+    aiMarked[u.ci] = u.prevAi;
+    selectedCell = u.ci;
+  }
   renderBoard();
 }
 
@@ -1416,6 +1457,10 @@ async function runSolver(mode) {
     body: JSON.stringify(buildPayload({ mode, from_blank: fromBlank })),
   });
   const data = await res.json();
+  if (data.tt_unsupported) {
+    $('solveBox').innerHTML = `<b>${data.model}</b>: TT-eprop is currently implemented for DeltaNet models (select <code>online_c2_cls</code>, <code>amadeus_live</code>, <code>v2_eprop_8k</code>, or <code>v2_bptt_8k</code>).`;
+    return;
+  }
   $('modelLatency').textContent = `${data.ms.toFixed(1)} ms`;
   oracleWrong.fill(false);
   ac3Stalled.fill(false);
@@ -1426,10 +1471,15 @@ async function runSolver(mode) {
     }
   }
   lastHint = { best_cell: -1, nu_r: data.nu_r };
+  const ttExtra = mode === 'tt_eprop'
+    ? `<br>Fast-Weight Bursts: <b>${data.bursts_used}/10</b> · Energy: <b>${data.energy_start.toFixed(4)} → ${data.energy_end.toFixed(4)}</b> · <i>0% forgetting (W_slow untouched)</i>`
+    : mode === 'repair'
+      ? `<br>Tries used: <b>${data.rounds_used}/${data.max_rounds || 10}</b> · Kept valid cells per try: <b>${(data.kept_hist || []).map((k, i) => `T${i+1}:${k}/${board.m}`).join(' → ')}</b>`
+      : '';
   $('solveBox').innerHTML =
     `<b>${data.model}</b> [${mode}] → ` +
     (data.solved ? `<b style="color:#86efac;">SOLVED!</b>` : `<b style="color:#fca5a5;">STALLED (violations highlighted)</b>`) +
-    `<br>Total steps: <b>K=${data.used_steps}</b> · Latency: <b>${data.ms.toFixed(2)} ms</b>`;
+    `<br>Total steps: <b>K=${data.used_steps}</b> · Latency: <b>${data.ms.toFixed(2)} ms</b>` + ttExtra;
   renderBoard();
 }
 
@@ -1516,6 +1566,40 @@ function checkMyMoves() {
   renderBoard();
 }
 
+function removeWrongMoves() {
+  if (!board) return;
+  stopTrace();
+  oracleWrong.fill(false);
+  ac3Stalled.fill(false);
+  const removed = [];
+  let kept = 0;
+  for (let i = 0; i < board.m; i++) {
+    if (userVals[i] > 0) {
+      if (userVals[i] !== board.cells[i][4]) {
+        removed.push({ ci: i, prev: userVals[i], prevAi: aiMarked[i] });
+        userVals[i] = 0;
+        aiMarked[i] = false;
+      } else {
+        kept++;
+      }
+    }
+  }
+  if (removed.length === 0) {
+    $('algoBox').innerHTML = kept === 0
+      ? 'No digits placed yet — nothing to remove.'
+      : `<b style="color:#86efac;">0 wrong cells found!</b> All ${kept}/${board.m} placed cells are correct.`;
+  } else {
+    undoStack.push({ batch: removed });
+    const coords = removed.map(x => `(${board.cells[x.ci][0]},${board.cells[x.ci][1]})`);
+    $('algoBox').innerHTML =
+      `<b style="color:#fb923c;">Removed ${removed.length} wrong cell${removed.length === 1 ? '' : 's'}</b> — kept <b style="color:#86efac;">${kept}/${board.m}</b> correct (Ctrl+Z to undo):<br>` +
+      `<span style="color:var(--muted);">${coords.slice(0, 12).join(', ')}${coords.length > 12 ? ' ...' : ''}</span>`;
+  }
+  lastHint = null;
+  $('applyHintBtn').disabled = true;
+  renderBoard();
+}
+
 async function compareAllModels() {
   if (!board || !modelsList.length) return;
   stopTrace();
@@ -1527,21 +1611,31 @@ async function compareAllModels() {
   };
   for (const m of modelsList) {
     state[`${m.id}_1`] = '<span style="color:var(--muted);">running...</span>';
+    state[`${m.id}_rep`] = '<span style="color:var(--muted);">running...</span>';
+    state[`${m.id}_tt`] = m.tt_eprop ? '<span style="color:var(--muted);">running...</span>' : '<span style="color:var(--muted);">n/a</span>';
     state[`${m.id}_2`] = '<span style="color:var(--muted);">running...</span>';
   }
   const renderTable = () => {
     let rows = '';
-    rows += `<tr><td><b>Algo: Pure AC-3</b></td><td colspan="2">${state.ac3}</td></tr>`;
-    rows += `<tr><td><b>Algo: Exact MRV</b></td><td colspan="2">${state.mrv}</td></tr>`;
+    rows += `<tr><td><b>Algo: Pure AC-3</b></td><td colspan="4">${state.ac3}</td></tr>`;
+    rows += `<tr><td><b>Algo: Exact MRV</b></td><td colspan="4">${state.mrv}</td></tr>`;
     for (const m of modelsList) {
-      rows += `<tr><td><b>${m.id}</b></td><td>${state[`${m.id}_1`]}</td><td>${state[`${m.id}_2`]}</td></tr>`;
+      rows += `<tr><td><b>${m.id}</b></td><td>${state[`${m.id}_1`]}</td><td>${state[`${m.id}_rep`]}</td><td>${state[`${m.id}_tt`]}</td><td>${state[`${m.id}_2`]}</td></tr>`;
     }
     $('solveBox').innerHTML =
-      `<table class="cmp-table"><tr><th>Solver</th><th>1-Shot K=64</th><th>B=2 Bifurcate</th></tr>${rows}</table>`;
+      `<table class="cmp-table"><tr><th>Solver</th><th>1-Shot</th><th>Erase&amp;Retry</th><th>TT-eprop</th><th>B=2 Bif</th></tr>${rows}</table>`;
   };
   const fmt = r => r.solved
     ? `<span style="color:#86efac;">SOLVED</span> (K=${r.used_steps}, ${r.ms.toFixed(0)}ms)`
     : `<span style="color:#fca5a5;">FAIL</span> (${r.ms.toFixed(0)}ms)`;
+  const fmtRep = r => r.solved
+    ? `<span style="color:#86efac;">SOLVED</span> (T${r.rounds_used}, ${r.ms.toFixed(0)}ms)`
+    : `<span style="color:#fca5a5;">FAIL</span> (${r.max_rounds || 10}T, ${r.ms.toFixed(0)}ms)`;
+  const fmtTt = r => r.tt_unsupported
+    ? `<span style="color:var(--muted);">n/a</span>`
+    : r.solved
+      ? `<span style="color:#86efac;">SOLVED</span> (${r.bursts_used}b, K=${r.used_steps}, ${r.ms.toFixed(0)}ms)`
+      : `<span style="color:#fca5a5;">FAIL</span> (E:${r.energy_end.toFixed(2)}, ${r.ms.toFixed(0)}ms)`;
 
   renderTable();
   const jobs = [];
@@ -1590,6 +1684,26 @@ async function compareAllModels() {
     jobs.push(
       fetch('/api/solve', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildPayload({ model: m.id, mode: 'repair', from_blank: 1 })),
+      }).then(r => r.json()).then(rrep => {
+        state[`${m.id}_rep`] = fmtRep(rrep);
+        renderTable();
+      })
+    );
+    if (m.tt_eprop) {
+      jobs.push(
+        fetch('/api/solve', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(buildPayload({ model: m.id, mode: 'tt_eprop', from_blank: 1 })),
+        }).then(r => r.json()).then(rtt => {
+          state[`${m.id}_tt`] = fmtTt(rtt);
+          renderTable();
+        })
+      );
+    }
+    jobs.push(
+      fetch('/api/solve', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildPayload({ model: m.id, mode: 'bifurcate', from_blank: 1 })),
       }).then(r => r.json()).then(r2 => {
         state[`${m.id}_2`] = fmt(r2);
@@ -1628,6 +1742,103 @@ document.addEventListener('keydown', e => {
   }
 });
 
+let autoLearnedBoardId = null;
+async function refreshLiveStatus() {
+  try {
+    const res = await fetch('/api/live_status');
+    if (!res.ok) return;
+    const d = await res.json();
+    if (!d.enabled) {
+      $('liveBadge').textContent = 'Disabled';
+      return;
+    }
+    const cStr = d.canary_in_total ? ` · C:${d.canary_in}/${d.canary_in_total}` : '';
+    $('liveBadge').textContent = `${d.boards_learned} learned · cos ${d.cos_bw.toFixed(3)}${cStr}`;
+  } catch (_) {}
+}
+
+async function learnCurrentBoard(fromAuto = false) {
+  if (!board) return;
+  const steps = parseInt($('learnStepsSel').value, 10) || 1;
+  const allFilled = userVals.every(v => v >= 1 && v <= 9);
+  $('learnBoardBtn').disabled = true;
+  $('liveBox').innerHTML = `Running <b>${steps}× ZeroBP CLS v2</b> (10-board diverse replay + L2 anchor 0.01 + 20-board unseen Canary check)...`;
+  try {
+    const res = await fetch('/api/learn', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildPayload({
+        solution: allFilled ? userVals : [],
+        use_mrv: allFilled ? 0 : 1,
+        steps,
+      })),
+    });
+    const d = await res.json();
+    if (!res.ok || d.error) {
+      $('liveBox').innerHTML = `<b style="color:#fca5a5;">${d.error || ('HTTP ' + res.status)}</b>`;
+      return;
+    }
+    const bTxt = d.before_solved
+      ? `<span style="color:#86efac;">SOLVED (K=${d.before_k})</span>`
+      : `<span style="color:#fca5a5;">FAIL</span>`;
+    const aTxt = d.after_solved
+      ? `<span style="color:#86efac;">SOLVED (K=${d.after_k})</span>`
+      : `<span style="color:#fca5a5;">FAIL</span>`;
+    const tTag = d.teacher === 'mrv'
+      ? `<span style="color:#fbbf24;">[MRV teacher]</span>`
+      : `<span style="color:#86efac;">[User/S2 solved]</span>`;
+    const rbTag = d.rolled_back
+      ? `<br><b style="color:#fb923c;">AUTO-ROLLED BACK:</b> Held-out Canary gate dropped — base weights protected!`
+      : '';
+    const cInColor = d.canary_in >= d.canary_in_base ? '#86efac' : '#fbbf24';
+    const cOodColor = d.canary_ood >= d.canary_ood_base ? '#86efac' : '#fbbf24';
+    $('liveBadge').textContent = `${d.boards_learned} learned · cos ${d.cos_bw.toFixed(3)} · C:${d.canary_in}/${d.canary_in_total}`;
+    $('liveBox').innerHTML =
+      `${fromAuto ? '<b>[Auto]</b> ' : ''}${tTag} 1-Shot: ${bTxt} → ${aTxt}${rbTag}<br>` +
+      `<b>Unseen Canary</b>: 6-8 <b style="color:${cInColor};">${d.canary_in}/${d.canary_in_total}</b> (base ${d.canary_in_base}) · ` +
+      `9×9 <b style="color:${cOodColor};">${d.canary_ood}/${d.canary_ood_total}</b> (base ${d.canary_ood_base})<br>` +
+      `Loss: <b>C=${d.cell_loss.toFixed(3)} R=${d.run_loss.toFixed(3)}</b> · cos(B,W)=<b>${d.cos_bw.toFixed(4)}</b> · <b>${d.ms.toFixed(0)} ms</b>`;
+  } catch (e) {
+    $('liveBox').innerHTML = `<b style="color:#fca5a5;">${e.message}</b>`;
+  } finally {
+    $('learnBoardBtn').disabled = false;
+  }
+}
+
+async function saveLiveWeights() {
+  $('saveLiveBtn').disabled = true;
+  try {
+    const res = await fetch('/api/save_live', { method: 'POST' });
+    const d = await res.json();
+    if (!res.ok || d.error) {
+      $('liveBox').innerHTML = `<b style="color:#fca5a5;">${d.error || ('HTTP ' + res.status)}</b>`;
+    } else {
+      $('liveBox').innerHTML =
+        `<b style="color:#86efac;">Saved pure-Rust .safetensors!</b><br>` +
+        `<code>${d.path}</code> (${(d.bytes / 1024).toFixed(1)} KB · ${d.boards_learned} boards, ${d.total_steps} steps)`;
+    }
+  } finally {
+    $('saveLiveBtn').disabled = false;
+  }
+}
+
+async function resetLiveWeights() {
+  $('resetLiveBtn').disabled = true;
+  try {
+    const res = await fetch('/api/reset_live', { method: 'POST' });
+    const d = await res.json();
+    if (res.ok && d.ok) {
+      $('liveBadge').textContent = `0 learned · cos ${d.cos_bw.toFixed(3)}`;
+      $('liveBox').innerHTML = `Reset <b>amadeus_live</b> cleanly back to base weights (KP twins re-mirrored: cos=${d.cos_bw.toFixed(3)}).`;
+    }
+  } finally {
+    $('resetLiveBtn').disabled = false;
+  }
+}
+
+$('learnBoardBtn').onclick = () => learnCurrentBoard(false);
+$('saveLiveBtn').onclick = saveLiveWeights;
+$('resetLiveBtn').onclick = resetLiveWeights;
 $('themeBtn').onclick = () => { nixieMode = !nixieMode; applyTheme(); };
 $('newBtn').onclick = loadNewPuzzle;
 $('hintBtn').onclick = runHint;
@@ -1648,10 +1859,13 @@ $('solve1ShotBtn').onclick = () => runSolver('oneshot');
 $('solveBifBtn').onclick = () => runSolver('bifurcate');
 $('solveIterBtn').onclick = () => runSolver('iter_nu');
 $('solveRevBtn').onclick = () => runSolver('reviter');
+$('solveRepairBtn').onclick = () => runSolver('repair');
+$('solveTtBtn').onclick = () => runSolver('tt_eprop');
 $('compareAllBtn').onclick = compareAllModels;
 $('algoAc3Btn').onclick = () => runAlgo('ac3');
 $('algoMrvBtn').onclick = () => runAlgo('mrv');
 $('checkOracleBtn').onclick = checkMyMoves;
+$('removeWrongBtn').onclick = removeWrongMoves;
 
 init();
 </script>

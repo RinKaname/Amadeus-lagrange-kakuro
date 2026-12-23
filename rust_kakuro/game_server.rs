@@ -4,19 +4,36 @@
 //! directly from `amadeus_kakuro.exe --serve 8080`, keeping all flagship FP32
 //! checkpoints resident in RAM for instant (~5-30 ms) AVX2+FMA inference!
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::{TcpListener, TcpStream};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Mutex, RwLock};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::eprop_train::{
+    solve_tt_eprop, KpTwins, LiveClsTrainer, TrainRng, TrainableWeights, TtEpropConfig,
+};
+#[cfg(not(target_arch = "wasm32"))]
 use super::{
-    cell_commit_score, compute_dynamic_legal, forward_board_ext, linear_vec, rmsnorm, silu,
-    softmax9, solve_board_bifurcate, solve_board_iter, solve_board_iter_reversible, verify_board,
-    Board, ModelWeights, PartitionTables, CELL_MSG_DYN, HC, HC2, HR, HR2, MSG_DIM, NP,
-    RUN_MSG_DYN, RUN_MSG_STATIC,
+    cell_commit_score, compute_dynamic_legal, forward_board_ext, linear_vec, load_boards, rmsnorm,
+    silu, softmax9, solve_board_bifurcate, solve_board_iter, solve_board_iter_reversible,
+    solve_board_repair, verify_board, Board, ModelWeights, PartitionTables, CELL_MSG_DYN, HC, HC2,
+    HR, HR2, MSG_DIM, NP, RUN_MSG_DYN, RUN_MSG_STATIC,
+};
+#[cfg(target_arch = "wasm32")]
+use super::{
+    linear_vec, rmsnorm, silu, softmax9, verify_board, Board, ModelWeights, PartitionTables,
+    CELL_MSG_DYN, HC, HC2, HR, HR2, MSG_DIM, NP, RUN_MSG_DYN, RUN_MSG_STATIC,
 };
 
 // =====================================================================
@@ -74,32 +91,32 @@ impl Rng {
 // 2D Unique-Solution Kakuro Generator (Exact Cell + Clue Coordinates!)
 // =====================================================================
 #[derive(Clone)]
-struct RunMeta {
-    dir: char,    // 'H' or 'V'
-    clue_r: usize,
-    clue_c: usize,
-    len: usize,
-    cells: Vec<usize>,
+pub(crate) struct RunMeta {
+    pub(crate) dir: char,    // 'H' or 'V'
+    pub(crate) clue_r: usize,
+    pub(crate) clue_c: usize,
+    pub(crate) len: usize,
+    pub(crate) cells: Vec<usize>,
 }
 
 #[derive(Clone)]
-struct Topo2D {
-    grid_h: usize,
-    grid_w: usize,
-    num_cells: usize,
-    num_runs: usize,
-    cell_rc: Vec<(usize, usize)>,
-    cell_h_run: Vec<usize>,
-    cell_v_run: Vec<usize>,
-    runs: Vec<RunMeta>,
+pub(crate) struct Topo2D {
+    pub(crate) grid_h: usize,
+    pub(crate) grid_w: usize,
+    pub(crate) num_cells: usize,
+    pub(crate) num_runs: usize,
+    pub(crate) cell_rc: Vec<(usize, usize)>,
+    pub(crate) cell_h_run: Vec<usize>,
+    pub(crate) cell_v_run: Vec<usize>,
+    pub(crate) runs: Vec<RunMeta>,
 }
 
-struct Puzzle2D {
-    topo: Topo2D,
-    rt: Vec<usize>,
-    sol: Vec<u8>,
-    diff: &'static str,
-    ac3_passes: usize,
+pub(crate) struct Puzzle2D {
+    pub(crate) topo: Topo2D,
+    pub(crate) rt: Vec<usize>,
+    pub(crate) sol: Vec<u8>,
+    pub(crate) diff: &'static str,
+    pub(crate) ac3_passes: usize,
 }
 
 fn union_mask_of(tables: &PartitionTables, l: usize, t: usize) -> u16 {
@@ -631,18 +648,31 @@ fn classify_2d(topo: &Topo2D, rt: &[usize], tables: &PartitionTables) -> (&'stat
     }
 }
 
-fn generate_2d_puzzle(size: usize, target_diff: Option<&str>, tables: &PartitionTables, seed: u64) -> Puzzle2D {
+pub(crate) fn generate_2d_puzzle(size: usize, target_diff: Option<&str>, tables: &PartitionTables, seed: u64) -> Puzzle2D {
     let mut rng = Rng::new(seed);
     let sz = size.clamp(5, 10);
     let max_nodes = if sz <= 7 { 6000 } else { 15000 };
+    #[cfg(not(target_arch = "wasm32"))]
     let t_start = Instant::now();
+    #[cfg(target_arch = "wasm32")]
+    let mut outer_iters = 0usize;
     let mut fallback: Option<Puzzle2D> = None;
 
     loop {
         // Safety timeout for rare combos (e.g. Easy 10x10 almost never exists!)
+        #[cfg(not(target_arch = "wasm32"))]
         if target_diff.is_some() && t_start.elapsed().as_secs_f64() > 3.5 {
             if let Some(fb) = fallback {
                 return fb;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            outer_iters += 1;
+            if target_diff.is_some() && outer_iters > 2200 {
+                if let Some(fb) = fallback {
+                    return fb;
+                }
             }
         }
         let topo = match sample_2d_topo(sz, sz, &mut rng) {
@@ -727,17 +757,17 @@ fn generate_2d_puzzle(size: usize, target_diff: Option<&str>, tables: &Partition
 // =====================================================================
 // Step-by-Step Neural Trace Forward Pass (For Live Attractor Scrubber!)
 // =====================================================================
-struct TraceFrame {
-    k: usize,
-    preds: Vec<u8>,
-    confs: Vec<f32>,
-    nu_r: Vec<f32>,
-    run_viol: Vec<f32>,
-    energy: f32,
-    solved: bool,
+pub(crate) struct TraceFrame {
+    pub(crate) k: usize,
+    pub(crate) preds: Vec<u8>,
+    pub(crate) confs: Vec<f32>,
+    pub(crate) nu_r: Vec<f32>,
+    pub(crate) run_viol: Vec<f32>,
+    pub(crate) energy: f32,
+    pub(crate) solved: bool,
 }
 
-fn forward_board_trace(
+pub(crate) fn forward_board_trace(
     w: &ModelWeights,
     b: &Board,
     fixed: &[u8],
@@ -1043,7 +1073,7 @@ fn forward_board_trace(
 // =====================================================================
 // Minimal Zero-Crate JSON Field Extractors
 // =====================================================================
-fn json_str<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn json_str<'a>(body: &'a str, key: &str) -> Option<&'a str> {
     let pat = format!("\"{}\"", key);
     let pos = body.find(&pat)? + pat.len();
     let rest = &body[pos..];
@@ -1057,7 +1087,7 @@ fn json_str<'a>(body: &'a str, key: &str) -> Option<&'a str> {
     Some(&inner[..end])
 }
 
-fn json_usize(body: &str, key: &str) -> Option<usize> {
+pub(crate) fn json_usize(body: &str, key: &str) -> Option<usize> {
     let pat = format!("\"{}\"", key);
     let pos = body.find(&pat)? + pat.len();
     let rest = &body[pos..];
@@ -1084,12 +1114,12 @@ fn json_usize_array(body: &str, key: &str) -> Option<Vec<usize>> {
     Some(out)
 }
 
-fn json_u8_array(body: &str, key: &str) -> Option<Vec<u8>> {
+pub(crate) fn json_u8_array(body: &str, key: &str) -> Option<Vec<u8>> {
     let v = json_usize_array(body, key)?;
     Some(v.into_iter().map(|x| x as u8).collect())
 }
 
-fn parse_board_from_json(body: &str) -> Option<Board> {
+pub(crate) fn parse_board_from_json(body: &str) -> Option<Board> {
     let grid_h = json_usize(body, "grid_h").unwrap_or(7);
     let grid_w = json_usize(body, "grid_w").unwrap_or(7);
     let h_run = json_usize_array(body, "h_run")?;
@@ -1102,7 +1132,7 @@ fn parse_board_from_json(body: &str) -> Option<Board> {
     Some(Board { grid_h, grid_w, m, r, diff: String::from("live"), h_run, v_run, rt, rl, sol })
 }
 
-fn fmt_u8_arr(v: &[u8]) -> String {
+pub(crate) fn fmt_u8_arr(v: &[u8]) -> String {
     let mut s = String::with_capacity(v.len() * 2 + 2);
     s.push('[');
     for (i, &x) in v.iter().enumerate() {
@@ -1113,7 +1143,7 @@ fn fmt_u8_arr(v: &[u8]) -> String {
     s
 }
 
-fn fmt_f32_arr(v: &[f32]) -> String {
+pub(crate) fn fmt_f32_arr(v: &[f32]) -> String {
     let mut s = String::with_capacity(v.len() * 7 + 2);
     s.push('[');
     for (i, &x) in v.iter().enumerate() {
@@ -1127,25 +1157,32 @@ fn fmt_f32_arr(v: &[f32]) -> String {
 // =====================================================================
 // Server State & Request Handlers
 // =====================================================================
+#[cfg(not(target_arch = "wasm32"))]
 struct LoadedModel {
     id: String,
     label: String,
-    weights: ModelWeights,
+    weights: RwLock<ModelWeights>,
+    tt_slow: RwLock<Option<(TrainableWeights, KpTwins)>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ServerState {
     models: Vec<LoadedModel>,
     tables: PartitionTables,
     seed_counter: AtomicU64,
     html_path: String,
+    ckpt_dir: String,
+    live_trainer: Mutex<Option<LiveClsTrainer>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ServerState {
     fn get_model(&self, id: &str) -> &LoadedModel {
         self.models.iter().find(|m| m.id == id).unwrap_or(&self.models[0])
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn send_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let hdr = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
@@ -1156,6 +1193,7 @@ fn send_response(stream: &mut TcpStream, status: &str, content_type: &str, body:
     let _ = stream.flush();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn handle_client(mut stream: TcpStream, state: &ServerState) {
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 4096];
@@ -1214,7 +1252,8 @@ fn handle_client(mut stream: TcpStream, state: &ServerState) {
         ("GET", "/api/models") => {
             let mut items = Vec::new();
             for m in &state.models {
-                items.push(format!("{{\"id\":\"{}\",\"label\":\"{}\"}}", m.id, m.label));
+                let has_tt = m.tt_slow.read().unwrap().is_some();
+                items.push(format!("{{\"id\":\"{}\",\"label\":\"{}\",\"tt_eprop\":{}}}", m.id, m.label, has_tt));
             }
             let out = format!("{{\"models\":[{}]}}", items.join(","));
             send_response(&mut stream, "200 OK", "application/json", out.as_bytes());
@@ -1268,7 +1307,10 @@ fn handle_client(mut stream: TcpStream, state: &ServerState) {
 
             let t0 = Instant::now();
             let cleg = compute_dynamic_legal(&b, &fixed, &state.tables);
-            let out = forward_board_ext(&lm.weights, &b, &fixed, &cleg, &state.tables, steps, true);
+            let out = {
+                let w = lm.weights.read().unwrap();
+                forward_board_ext(&w, &b, &fixed, &cleg, &state.tables, steps, true)
+            };
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             let mut best_i: isize = -1;
@@ -1322,7 +1364,10 @@ fn handle_client(mut stream: TcpStream, state: &ServerState) {
 
             let t0 = Instant::now();
             let cleg = compute_dynamic_legal(&b, &fixed, &state.tables);
-            let frames = forward_board_trace(&lm.weights, &b, &fixed, &cleg, &state.tables, steps);
+            let frames = {
+                let w = lm.weights.read().unwrap();
+                forward_board_trace(&w, &b, &fixed, &cleg, &state.tables, steps)
+            };
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             let f_json: Vec<String> = frames
@@ -1353,38 +1398,91 @@ fn handle_client(mut stream: TcpStream, state: &ServerState) {
             let lm = state.get_model(model_id);
 
             let t0 = Instant::now();
-            let (preds, used, nu_r) = if from_blank || fixed.iter().all(|&x| x == 0) {
-                match mode {
-                    "bifurcate" => {
-                        let (pr, u, _) = solve_board_bifurcate(&lm.weights, &b, &state.tables, 48, 32, 2);
-                        let cleg = compute_dynamic_legal(&b, &pr, &state.tables);
-                        let ext = forward_board_ext(&lm.weights, &b, &pr, &cleg, &state.tables, 1, false);
-                        (pr, u, ext.nu_r)
-                    }
-                    "iter_nu" => {
-                        let (pr, u) = solve_board_iter(&lm.weights, &b, &state.tables, 16, true, "1cell", 0.90, "nu", 0.10);
-                        let cleg = compute_dynamic_legal(&b, &pr, &state.tables);
-                        let ext = forward_board_ext(&lm.weights, &b, &pr, &cleg, &state.tables, 1, false);
-                        (pr, u, ext.nu_r)
-                    }
-                    "reviter" => {
-                        let (pr, u, _) = solve_board_iter_reversible(&lm.weights, &b, &state.tables, 16, true, "nu", 0.10, 8, 0.0);
-                        let cleg = compute_dynamic_legal(&b, &pr, &state.tables);
-                        let ext = forward_board_ext(&lm.weights, &b, &pr, &cleg, &state.tables, 1, false);
-                        (pr, u, ext.nu_r)
-                    }
-                    _ => {
-                        let zf = vec![0u8; b.m];
-                        let cleg = compute_dynamic_legal(&b, &zf, &state.tables);
-                        let ext = forward_board_ext(&lm.weights, &b, &zf, &cleg, &state.tables, 64, true);
-                        (ext.preds, ext.used, ext.nu_r)
-                    }
+            if mode == "repair" {
+                let use_fixed = if from_blank { vec![0u8; b.m] } else { fixed.clone() };
+                let max_rounds = json_usize(&body, "rounds").unwrap_or(10).clamp(1, 20);
+                let (preds, used, rounds_used, nu_r, kept_hist) = {
+                    let w = lm.weights.read().unwrap();
+                    solve_board_repair(&w, &b, &use_fixed, &state.tables, 48, max_rounds, 0.0, true, true)
+                };
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let solved = verify_board(&preds, &b);
+                let kh_str: Vec<String> = kept_hist.iter().map(|v| v.to_string()).collect();
+                let resp = format!(
+                    "{{\"model\":\"{}\",\"mode\":\"repair\",\"ms\":{:.2},\"used_steps\":{},\"rounds_used\":{},\"max_rounds\":{},\"kept_hist\":[{}],\"solved\":{},\"preds\":{},\"nu_r\":{}}}",
+                    lm.id, ms, used, rounds_used, max_rounds, kh_str.join(","), solved, fmt_u8_arr(&preds), fmt_f32_arr(&nu_r)
+                );
+                send_response(&mut stream, "200 OK", "application/json", resp.as_bytes());
+                return;
+            }
+            if mode == "tt_eprop" {
+                let tt_guard = lm.tt_slow.read().unwrap();
+                if let Some((ref w_slow, ref kp_slow)) = *tt_guard {
+                    let use_fixed = if from_blank { vec![0u8; b.m] } else { fixed.clone() };
+                    let cfg = TtEpropConfig {
+                        k_base: 48,
+                        r_tta: 10,
+                        k_burst: 8,
+                        eta_fast: 3e-3,
+                        tau: 1.5,
+                        mimo_head_only: true,
+                        reset_between_bursts: false,
+                        ..Default::default()
+                    };
+                    let res = solve_tt_eprop(w_slow, kp_slow, &b, &use_fixed, &state.tables, &cfg);
+                    let w = lm.weights.read().unwrap();
+                    let cleg = compute_dynamic_legal(&b, &res.preds, &state.tables);
+                    let ext = forward_board_ext(&w, &b, &res.preds, &cleg, &state.tables, 1, false);
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let resp = format!(
+                        "{{\"model\":\"{}\",\"mode\":\"tt_eprop\",\"ms\":{:.2},\"used_steps\":{},\"solved\":{},\"bursts_used\":{},\"energy_start\":{:.4},\"energy_end\":{:.4},\"preds\":{},\"nu_r\":{}}}",
+                        lm.id, ms, res.total_steps, res.solved, res.bursts_used,
+                        res.energy_start, res.energy_end, fmt_u8_arr(&res.preds), fmt_f32_arr(&ext.nu_r)
+                    );
+                    send_response(&mut stream, "200 OK", "application/json", resp.as_bytes());
+                } else {
+                    let resp = format!(
+                        "{{\"model\":\"{}\",\"mode\":\"tt_eprop\",\"tt_unsupported\":true,\"ms\":0.0,\"used_steps\":0,\"solved\":false,\"preds\":{},\"nu_r\":[]}}",
+                        lm.id, fmt_u8_arr(&vec![0u8; b.m])
+                    );
+                    send_response(&mut stream, "200 OK", "application/json", resp.as_bytes());
                 }
-            } else {
-                // Solve starting from player's current partial board!
-                let cleg = compute_dynamic_legal(&b, &fixed, &state.tables);
-                let ext = forward_board_ext(&lm.weights, &b, &fixed, &cleg, &state.tables, 64, true);
-                (ext.preds, ext.used, ext.nu_r)
+                return;
+            }
+            let (preds, used, nu_r) = {
+                let w = lm.weights.read().unwrap();
+                if from_blank || fixed.iter().all(|&x| x == 0) {
+                    match mode {
+                        "bifurcate" => {
+                            let (pr, u, _) = solve_board_bifurcate(&w, &b, &state.tables, 48, 32, 2);
+                            let cleg = compute_dynamic_legal(&b, &pr, &state.tables);
+                            let ext = forward_board_ext(&w, &b, &pr, &cleg, &state.tables, 1, false);
+                            (pr, u, ext.nu_r)
+                        }
+                        "iter_nu" => {
+                            let (pr, u) = solve_board_iter(&w, &b, &state.tables, 16, true, "1cell", 0.90, "nu", 0.10);
+                            let cleg = compute_dynamic_legal(&b, &pr, &state.tables);
+                            let ext = forward_board_ext(&w, &b, &pr, &cleg, &state.tables, 1, false);
+                            (pr, u, ext.nu_r)
+                        }
+                        "reviter" => {
+                            let (pr, u, _) = solve_board_iter_reversible(&w, &b, &state.tables, 16, true, "nu", 0.10, 8, 0.0);
+                            let cleg = compute_dynamic_legal(&b, &pr, &state.tables);
+                            let ext = forward_board_ext(&w, &b, &pr, &cleg, &state.tables, 1, false);
+                            (pr, u, ext.nu_r)
+                        }
+                        _ => {
+                            let zf = vec![0u8; b.m];
+                            let cleg = compute_dynamic_legal(&b, &zf, &state.tables);
+                            let ext = forward_board_ext(&w, &b, &zf, &cleg, &state.tables, 64, true);
+                            (ext.preds, ext.used, ext.nu_r)
+                        }
+                    }
+                } else {
+                    let cleg = compute_dynamic_legal(&b, &fixed, &state.tables);
+                    let ext = forward_board_ext(&w, &b, &fixed, &cleg, &state.tables, 64, true);
+                    (ext.preds, ext.used, ext.nu_r)
+                }
             };
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let solved = verify_board(&preds, &b);
@@ -1431,11 +1529,135 @@ fn handle_client(mut stream: TcpStream, state: &ServerState) {
                 send_response(&mut stream, "200 OK", "application/json", resp.as_bytes());
             }
         }
+        ("GET", "/api/live_status") => {
+            let guard = state.live_trainer.lock().unwrap();
+            if let Some(ref tr) = *guard {
+                let resp = format!(
+                    "{{\"enabled\":true,\"boards_learned\":{},\"total_steps\":{},\"replay_size\":{},\"user_exp_size\":{},\"cos_bw\":{:.4},\"canary_in\":{},\"canary_in_total\":{},\"canary_in_base\":{},\"canary_ood\":{},\"canary_ood_total\":{},\"canary_ood_base\":{},\"last_loss\":{:.4},\"last_ms\":{:.1}}}",
+                    tr.boards_learned, tr.opt_step, tr.replay_base.len(), tr.user_exp.len(),
+                    tr.last_cos_bw, tr.canary_in_last, tr.canary_in.len(), tr.canary_in_base,
+                    tr.canary_ood_last, tr.canary_ood.len(), tr.canary_ood_base,
+                    tr.last_loss, tr.last_ms
+                );
+                send_response(&mut stream, "200 OK", "application/json", resp.as_bytes());
+            } else {
+                send_response(&mut stream, "200 OK", "application/json", b"{\"enabled\":false}");
+            }
+        }
+        ("POST", "/api/learn") => {
+            let mut b = match parse_board_from_json(&body) {
+                Some(v) => v,
+                None => {
+                    send_response(&mut stream, "400 Bad Request", "application/json", b"{\"error\":\"bad board\"}");
+                    return;
+                }
+            };
+            // model.md Sec 6.2: default 1 step, hard cap 3 steps (no single-board 10x hammering!)
+            let steps = json_usize(&body, "steps").unwrap_or(1).clamp(1, 3);
+            let use_mrv = json_usize(&body, "use_mrv").unwrap_or(0) == 1;
+            let mut sol = json_u8_array(&body, "solution").unwrap_or_default();
+            let teacher = if sol.len() == b.m && verify_board(&sol, &b) {
+                "user"
+            } else if use_mrv {
+                let zf = vec![0u8; b.m];
+                let (mrv_sol, ok, _, _) = algo_mrv_board(&b, &zf, &state.tables, 200_000);
+                if !ok || !verify_board(&mrv_sol, &b) {
+                    send_response(&mut stream, "400 Bad Request", "application/json", b"{\"error\":\"MRV could not solve board\"}");
+                    return;
+                }
+                sol = mrv_sol;
+                "mrv"
+            } else {
+                send_response(&mut stream, "400 Bad Request", "application/json", b"{\"error\":\"Solution incomplete or invalid (solve the board first or enable MRV teach)\"}");
+                return;
+            };
+            b.sol = sol;
+
+            let mut guard = state.live_trainer.lock().unwrap();
+            let tr = match guard.as_mut() {
+                Some(t) => t,
+                None => {
+                    send_response(&mut stream, "500 Internal Server Error", "application/json", b"{\"error\":\"Live trainer not initialized\"}");
+                    return;
+                }
+            };
+            // model.md Sec 6.2: batch-scaled peak_lr = 1.2e-5 with 6-step warmup + L2 anchor 0.05
+            match tr.learn_board(&b, &state.tables, steps, 1.2e-5) {
+                Ok((rep, new_mw)) => {
+                    if !rep.rolled_back {
+                        if let Some(lm) = state.models.iter().find(|m| m.id == "amadeus_live") {
+                            let mut w_lock = lm.weights.write().unwrap();
+                            *w_lock = new_mw;
+                            let mut tt_lock = lm.tt_slow.write().unwrap();
+                            *tt_lock = Some((tr.weights.clone(), tr.kp.clone()));
+                        }
+                    }
+                    let resp = format!(
+                        "{{\"ok\":true,\"teacher\":\"{}\",\"before_solved\":{},\"before_k\":{},\"after_solved\":{},\"after_k\":{},\"cell_loss\":{:.4},\"run_loss\":{:.4},\"cos_bw\":{:.4},\"boards_learned\":{},\"total_steps\":{},\"replay_size\":{},\"user_exp_size\":{},\"canary_in\":{},\"canary_in_total\":{},\"canary_in_base\":{},\"canary_ood\":{},\"canary_ood_total\":{},\"canary_ood_base\":{},\"rolled_back\":{},\"ms\":{:.1}}}",
+                        teacher, rep.before_solved, rep.before_k, rep.after_solved, rep.after_k,
+                        rep.cell_loss, rep.run_loss, rep.cos_bw,
+                        rep.boards_learned, rep.total_steps, rep.replay_size, rep.user_exp_size,
+                        rep.canary_in, rep.canary_in_total, rep.canary_in_base,
+                        rep.canary_ood, rep.canary_ood_total, rep.canary_ood_base,
+                        rep.rolled_back, rep.ms
+                    );
+                    send_response(&mut stream, "200 OK", "application/json", resp.as_bytes());
+                }
+                Err(e) => {
+                    let resp = format!("{{\"error\":\"{}\"}}", e.replace('"', "'"));
+                    send_response(&mut stream, "400 Bad Request", "application/json", resp.as_bytes());
+                }
+            }
+        }
+        ("POST", "/api/save_live") => {
+            let guard = state.live_trainer.lock().unwrap();
+            if let Some(ref tr) = *guard {
+                let out_path = format!(
+                    "{}/amadeus_lagrange_kakuro_live_learned.safetensors",
+                    state.ckpt_dir.trim_end_matches(&['/', '\\'][..])
+                );
+                match tr.weights.save_safetensors(&out_path) {
+                    Ok(bytes) => {
+                        let resp = format!(
+                            "{{\"ok\":true,\"path\":\"{}\",\"bytes\":{},\"boards_learned\":{},\"total_steps\":{}}}",
+                            out_path.replace('\\', "/"), bytes, tr.boards_learned, tr.opt_step
+                        );
+                        send_response(&mut stream, "200 OK", "application/json", resp.as_bytes());
+                    }
+                    Err(e) => {
+                        let resp = format!("{{\"error\":\"{}\"}}", e.replace('"', "'"));
+                        send_response(&mut stream, "500 Internal Server Error", "application/json", resp.as_bytes());
+                    }
+                }
+            } else {
+                send_response(&mut stream, "400 Bad Request", "application/json", b"{\"error\":\"Live trainer disabled\"}");
+            }
+        }
+        ("POST", "/api/reset_live") => {
+            let mut guard = state.live_trainer.lock().unwrap();
+            if let Some(ref mut tr) = *guard {
+                let mw = tr.reset();
+                if let Some(lm) = state.models.iter().find(|m| m.id == "amadeus_live") {
+                    let mut w_lock = lm.weights.write().unwrap();
+                    *w_lock = mw;
+                    let mut tt_lock = lm.tt_slow.write().unwrap();
+                    *tt_lock = Some((tr.weights.clone(), tr.kp.clone()));
+                }
+                let resp = format!(
+                    "{{\"ok\":true,\"cos_bw\":{:.4},\"replay_size\":{},\"canary_in\":{},\"canary_in_total\":{},\"canary_ood\":{},\"canary_ood_total\":{}}}",
+                    tr.last_cos_bw, tr.replay_base.len(), tr.canary_in_last, tr.canary_in.len(),
+                    tr.canary_ood_last, tr.canary_ood.len()
+                );
+                send_response(&mut stream, "200 OK", "application/json", resp.as_bytes());
+            } else {
+                send_response(&mut stream, "400 Bad Request", "application/json", b"{\"error\":\"Live trainer disabled\"}");
+            }
+        }
         _ => send_response(&mut stream, "404 Not Found", "text/plain", b"Not found"),
     }
 }
 
-fn algo_ac3_board(
+pub(crate) fn algo_ac3_board(
     b: &Board,
     fixed: &[u8],
     tables: &PartitionTables,
@@ -1494,7 +1716,7 @@ fn algo_ac3_board(
     (preds, resolved, passes, contradiction)
 }
 
-fn algo_mrv_board(
+pub(crate) fn algo_mrv_board(
     b: &Board,
     fixed: &[u8],
     tables: &PartitionTables,
@@ -1649,22 +1871,147 @@ fn algo_mrv_board(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run_server(port: u16, ckpt_dir: &str, html_path: &str) {
+    let tables = PartitionTables::build();
     let candidates = [
-        ("online_c2_cls", "ZeroBP + Online CLS (v2 + 38 unlabeled 9x9 updates)", "amadeus_lagrange_kakuro_online_c2_cls.safetensors"),
-        ("v2_eprop_8k", "100% Zero-Backprop e-prop (v2_eprop_8k)", "amadeus_lagrange_kakuro_v2_eprop_8k.safetensors"),
-        ("v2_bptt_8k", "Exact 16-Step BPTT Reference (v2_bptt_8k)", "amadeus_lagrange_kakuro_v2_bptt_8k.safetensors"),
+        ("online_c2_cls", "ZeroBP + Online CLS (v2 + 38 unlabeled 9x9 updates)", "amadeus_lagrange_kakuro_online_c2_cls.safetensors", 1.0f32),
+        ("v2_eprop_8k", "100% Zero-Backprop e-prop (v2_eprop_8k)", "amadeus_lagrange_kakuro_v2_eprop_8k.safetensors", 1.0f32),
+        ("v2_bptt_8k", "Exact 16-Step BPTT Reference (v2_bptt_8k)", "amadeus_lagrange_kakuro_v2_bptt_8k.safetensors", 1.0f32),
+        ("gdn2_b10", "ZeroBP Gated DeltaNet-2 (b=1.0, 2.4k abl)", "amadeus_lagrange_kakuro_gdn2_b10.safetensors", 1.0f32),
+        ("gdn2_b20", "ZeroBP Gated DeltaNet-2 (b=2.0 reflect, 2.4k abl)", "amadeus_lagrange_kakuro_gdn2_b20.safetensors", 2.0f32),
     ];
+
+    // Initialize pure-Rust live learnable ZeroBP CLS model (`amadeus_live`) from online_c2_cls or v2_eprop_8k
+    let base_live_path = [
+        "amadeus_lagrange_kakuro_online_c2_cls.safetensors",
+        "amadeus_lagrange_kakuro_v2_eprop_8k.safetensors",
+    ]
+    .iter()
+    .map(|f| format!("{}/{}", ckpt_dir.trim_end_matches(&['/', '\\'][..]), f))
+    .find(|p| Path::new(p).exists());
+
     let mut models = Vec::new();
-    for (id, label, fname) in candidates {
-        let full = format!("{}/{}", ckpt_dir.trim_end_matches(&['/', '\\'][..]), fname);
-        if Path::new(&full).exists() {
-            println!("  [LOAD] {} <- {}", id, full);
-            models.push(LoadedModel {
-                id: id.to_string(),
-                label: label.to_string(),
-                weights: ModelWeights::load(&full, 1.0),
-            });
+    let live_trainer = if let Some(ref base_p) = base_live_path {
+        // 1. Seed Hippocampal Replay from train_8k_5to8.txt (128 diverse boards, disjoint from val/bench!)
+        let mut replay_seed: Vec<Board> = Vec::new();
+        if Path::new("data/train_8k_5to8.txt").exists() {
+            let all_b = load_boards("data/train_8k_5to8.txt");
+            let step = (all_b.len() / 128).max(1);
+            for b in all_b.into_iter().step_by(step).take(128) {
+                replay_seed.push(b);
+            }
+        }
+        if replay_seed.is_empty() {
+            for k in 0..24u64 {
+                let sz = 5 + ((k as usize) % 4);
+                let puz = generate_2d_puzzle(sz, None, &tables, 99000 + k);
+                replay_seed.push(Board {
+                    grid_h: puz.topo.grid_h, grid_w: puz.topo.grid_w,
+                    m: puz.topo.num_cells, r: puz.topo.num_runs,
+                    diff: puz.diff.to_string(), h_run: puz.topo.cell_h_run,
+                    v_run: puz.topo.cell_v_run, rt: puz.rt,
+                    rl: puz.topo.runs.iter().map(|rm| rm.len).collect(), sol: puz.sol,
+                });
+            }
+        }
+        // 2. Frozen Held-Out Canary Sets (20 unseen 6-8 + 10 unseen 9x9; NEVER trained on!)
+        let mut canary_in: Vec<Board> = Vec::new();
+        if Path::new("data/val_400_5to8.txt").exists() {
+            let vb: Vec<Board> = load_boards("data/val_400_5to8.txt")
+                .into_iter()
+                .filter(|b| b.grid_h >= 6)
+                .collect();
+            let step = (vb.len() / 20).max(1);
+            for b in vb.into_iter().step_by(step).take(20) {
+                canary_in.push(b);
+            }
+        }
+        let mut canary_ood: Vec<Board> = Vec::new();
+        if Path::new("data/online_9x9_stream.txt").exists() {
+            let ob = load_boards("data/online_9x9_stream.txt");
+            let step = (ob.len() / 10).max(1);
+            for b in ob.into_iter().step_by(step).take(10) {
+                canary_ood.push(b);
+            }
+        }
+        let tr = LiveClsTrainer::init(base_p, replay_seed, canary_in, canary_ood, &tables);
+        let mw = tr.weights.to_model_weights();
+        let tt_init = Some((tr.weights.clone(), tr.kp.clone()));
+        models.push(LoadedModel {
+            id: "amadeus_live".to_string(),
+            label: "Amadeus Live v2 (ZeroBP CLS + Canary Guardrail)".to_string(),
+            weights: RwLock::new(mw),
+            tt_slow: RwLock::new(tt_init),
+        });
+        Some(tr)
+    } else {
+        None
+    };
+
+    // Parallelize candidate loading + local Weight Mirroring across threads (~4x faster startup!)
+    let mut loaded_cands: Vec<Option<LoadedModel>> = (0..candidates.len()).map(|_| None).collect();
+    let live_base_tt: Option<(String, TrainableWeights, KpTwins)> = match (&base_live_path, &live_trainer) {
+        (Some(bp), Some(tr)) => Some((bp.clone(), tr.weights.clone(), tr.kp.clone())),
+        _ => None,
+    };
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (idx, (id, label, fname, beta_max)) in candidates.iter().enumerate() {
+            let full = format!("{}/{}", ckpt_dir.trim_end_matches(&['/', '\\'][..]), fname);
+            let lb_ref = &live_base_tt;
+            let id_s = id.to_string();
+            let lbl_s = label.to_string();
+            let bm = *beta_max;
+            handles.push((
+                idx,
+                s.spawn(move || {
+                    if !Path::new(&full).exists() {
+                        return None;
+                    }
+                    println!("  [LOAD] {} <- {} (beta_max={})", id_s, full, bm);
+                    let mw = ModelWeights::load(&full, bm);
+                    let tt_pair = if !mw.cell_mimo.is_gdn2 {
+                        if let Some((ref bp, ref tw0, ref kp0)) = lb_ref {
+                            if bp == &full {
+                                Some((tw0.clone(), kp0.clone()))
+                            } else {
+                                let tw = TrainableWeights::load(&full, bm);
+                                let mut rng = TrainRng::new(20261222 + (idx as u64));
+                                let mut kp = KpTwins::new_random(&tw, &mut rng);
+                                for _ in 0..25 {
+                                    KpTwins::weight_mirror_step(&tw, &mut kp, &mut rng, 256, 0.2);
+                                }
+                                Some((tw, kp))
+                            }
+                        } else {
+                            let tw = TrainableWeights::load(&full, bm);
+                            let mut rng = TrainRng::new(20261222 + (idx as u64));
+                            let mut kp = KpTwins::new_random(&tw, &mut rng);
+                            for _ in 0..25 {
+                                KpTwins::weight_mirror_step(&tw, &mut kp, &mut rng, 256, 0.2);
+                            }
+                            Some((tw, kp))
+                        }
+                    } else {
+                        None
+                    };
+                    Some(LoadedModel {
+                        id: id_s,
+                        label: lbl_s,
+                        weights: RwLock::new(mw),
+                        tt_slow: RwLock::new(tt_pair),
+                    })
+                }),
+            ));
+        }
+        for (idx, h) in handles {
+            loaded_cands[idx] = h.join().unwrap();
+        }
+    });
+    for opt_m in loaded_cands {
+        if let Some(m) = opt_m {
+            models.push(m);
         }
     }
     assert!(!models.is_empty(), "No .safetensors checkpoints found in '{}'", ckpt_dir);
@@ -1676,9 +2023,11 @@ pub fn run_server(port: u16, ckpt_dir: &str, html_path: &str) {
 
     let state = Arc::new(ServerState {
         models,
-        tables: PartitionTables::build(),
+        tables,
         seed_counter: AtomicU64::new(seed_now),
         html_path: html_path.to_string(),
+        ckpt_dir: ckpt_dir.to_string(),
+        live_trainer: Mutex::new(live_trainer),
     });
 
     let addr = format!("127.0.0.1:{}", port);

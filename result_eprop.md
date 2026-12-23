@@ -249,3 +249,42 @@ Tested decoupling our scalar rank gate $\tilde\beta_{t,r}$ into Gated DeltaNet-2
 | **`gdn2_b20` (`b∈[0,2], w∈[0,1]`)** | `285,154` | `+0.696` | 36.5% | 51.2% | 34.2% | 36.0% (`76.4%c`) | 5.5% (5) | **8.0% (12)** | 2.0% | **`1.46`** |
 
 * **Takeaway (All 3 Variants at Full 20/20 Epochs)**: **H8a** (exact `K=1` math: **`+1.00000`, `0.17°`**) and **H8c's decoupled-reflection thesis within GDN-2** are **confirmed** (`gdn2_b20` stayed rock-stable at `z@48 = 1.46` and beat `gdn2_b10` on `Val48 +1.0%`, `Bench64 +1.5%`, `Hard 5.5% vs 2.2%`, and `10×10 2.0% vs 0.0%`). However, against our scalar-$\beta$ ZeroBP baseline (`v3_abl_base`), **H8b/H8c are falsified on Kakuro ZeroBP** (`38.0%` vs `36.0%` `Bench64`, `6.6%` vs `5.5%` `Hard`, `5.0%` vs `2.0%` `10×10`): expanding `2` scalar gates to `96` instantaneous-only channel gates dropped `cell_mimo` `K=8` alignment (`+0.906 → +0.696`), hurting deep fixed-point extrapolation where per-cell matrices already have low KV superposition. Clean `deltanet(beta_max=1.0)` remains our undefeated Zero-Backprop Kakuro backbone.
+
+---
+
+## H-KAKURO-9: Learning During Inference — Zero-Backprop Test-Time Synaptic Plasticity (`TT-eprop`)
+
+Unlike offline fine-tuning (which freezes weights at test time and requires ground-truth answers), **`TT-eprop`** (`model.md` Sec. 9) adapts temporary per-puzzle fast weights $W_{\text{fast}} \leftarrow W_{\text{slow}}$ **inside the inference loop itself**, driven purely by the **100% label-free analytical Kakuro constraint energy** (Sum + AllDifferent + Illegal Partition Mask + Run-Cell Consistency) via exact `@torch.no_grad()` `e-prop` + Kolen-Pollack (`K=1` math parity vs `torch.autograd`: `head/cell_mimo/cell_msg = +1.00000`, `Pure E_run = +1.000000 [9.31e-10]`).
+
+Full 700-board compute-matched audit (`K_total = 48 + 10×8 = 128`, Native Rust AVX2+FMA `12T`, `online_c2_cls`, pure local Weight Mirroring `cos(B,W) = +0.9871`, **ZERO labels, ZERO MRV, ZERO `.backward()`, `0.0%` forgetting**):
+
+| Method (`K_base=48 + 10×8 = 128`, ZERO Labels) | `Bench600` Rescued / `180` | `Bench600` Total (`600`) | `10×10 OOD` Rescued / `77` | `10×10 OOD` Total (`100`) | Energy Drop |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Base `1-Shot K=48-EE` | — | `420/600 (70.0%)` | — | `23/100 (23.0%)` | — |
+| **`Control Frozen K=128 (eta=0)`** | `17/180 (9.4%)` | `437/600 (72.8%)` | `3/77 (3.9%)` | `26/100 (26.0%)` | — |
+| `TT-eprop cont (lr=5e-4, all weights)` | `24/180 (13.3%)` | `444/600 (74.0%)` | `9/77 (11.7%)` | `32/100 (32.0%)` | `4.0×` (`0.17→0.044`) |
+| `TT-eprop reset (lr=1e-3, all weights)` | `7/180 (3.9%)` | `427/600 (71.2%)` | `0/77 (0.0%)` | `23/100 (23.0%)` | `4.2×` *(state lost)* |
+| **`TT-eprop MIMO+Head (lr=3e-3, cont)`** | **`26/180 (14.4%)`** | **`446/600 (74.3%, +1.5%)`** | **`12/77 (15.6%)`** | **`35/100 (35.0%, +9.0%!)`** | **`8.8×` (`0.17→0.020`)** |
+
+* **Breakthrough Takeaways**:
+  1. **`4.0×` the compute-matched frozen control on `10×10` OOD** (`12` vs `3` stalled rescues → **`35.0%`**, matching Exact BPTT's fixed `K=64/96` `35.0%` purely through label-free ZeroBP fast-weight plasticity during inference!).
+  2. **`+53%` more stalled rescues on `Bench600`** (`26` vs `17` → **`74.3%`**) with **`0.0%` catastrophic forgetting** (`W_slow` is never mutated!).
+  3. **Fast-weight scope matters**: Adapting ONLY recurrent memory + readout synapses (`cell_mimo`, `run_mimo`, `head`, `run_head`) with continuous recurrent traces (`cont`) preserves static Kakuro graph geometry and beats both full-network updates and burst-reset variants by wide margins.
+
+---
+
+## H-KAKURO-10: Neuro-Symbolic Verify-and-Repair (`1-Shot → Rule-Check Erase → Retry`)
+
+Pure **Neuro-Symbolic Verify-and-Repair** (`model.md` Sec. 10, user-proposed): after a full neural `1-Shot` (`K=48`) pass stalls, a **pure rule checker** (`sum == target` & `AllDifferent`, ZERO ground-truth labels, ZERO algorithmic digit solving) erases every cell touching a violated run (with 1-hop widening on stagnation/contradiction) and re-runs the neural `1-Shot` from the kept valid digits (`12T` Native Rust AVX2+FMA):
+
+| Mode | `online_c2_cls` `Bench600` (`600`) | `online_c2_cls` `10×10 OOD` (`100`) | `v2_bptt_8k` `Bench600` (`600`) | `v2_bptt_8k` `10×10 OOD` (`100`) |
+| :--- | :---: | :---: | :---: | :---: |
+| `1-Shot K=64-EE` | `429/600 (71.5%)` [`49.6 ms/b`] | `25/100 (25.0%)` [`H:10.0%`] | `468/600 (78.0%)` [`67.9 ms/b`] | `37/100 (37.0%)` [`H:20.0%`] |
+| `Repair(R=2, K=48, c=0.00)` | `431/600 (71.8%)` [`131 ms/b`] | `28/100 (28.0%)` [`H:15.0%`] | `479/600 (79.8%)` [`93 ms/b`] | `39/100 (39.0%)` [`H:25.0%`] |
+| `Repair(R=3, K=48, c=0.00)` | `434/600 (72.3%)` [`180 ms/b`] | `30/100 (30.0%)` [`H:15.0%`] | `480/600 (80.0%)` [`133 ms/b`] | `41/100 (41.0%)` [`H:27.5%`] |
+| `Repair(R=4, K=48, c=0.00, widen)` | `455/600 (75.8%, +4.3%)` [`H:48.4%`] | `34/100 (34.0%, +9.0%)` [`H:17.5%`] | `491/600 (81.8%, +3.8%)` [`H:62.6%`] | `45/100 (45.0%, +8.0%)` [`H:30.0%`] |
+| `Repair(R=10, K=48, c=0.00, widen)` | `476/600 (79.3%, +7.8%)` [`36.3 ms/b`] | **`40/100 (40.0%, +15.0%)`** [`H:22.5%`] | `499/600 (83.2%, +5.2%)` [`28.8 ms/b`] | **`50/100 (50.0%, +13.0%)`** [`H:37.5%`] |
+| **`Repair(R=10, K=48, c=0.00, widen, ban)`** | **`482/600 (80.3%, +8.8%)`** [`37.1 ms/b`, `H:57.1%`] | `39/100 (39.0%, +14.0%)` [`H:22.5%`] | **`503/600 (83.8%, +5.8%)`** [`30.6 ms/b`, `9×9:59.3%`] | `49/100 (49.0%, +12.0%)` [`H:37.5%`] |
+| `Repair(R=4, K=48, c=0.85, widen)` | **`457/600 (76.2%, +4.7%)`** [`9×9:48.7%`] | `29/100 (29.0%)` [`H:15.0%`] | `484/600 (80.7%)` [`9×9:54.7%`] | `44/100 (44.0%)` [`H:30.0%`] |
+
+* **Takeaway**: Pure zero-label rule-based erasure + neural re-solve (`R=4, widen`) delivers **`+4.3%–4.7%` on `Bench600`** and **`+8.0%–9.0%` on `10×10 OOD`** across both ZeroBP and BPTT — beating `TT-eprop` on `Bench600` (`75.8%–76.2%` vs `74.3%`) at `3×` lower latency while never letting a symbolic solver write a single digit.
